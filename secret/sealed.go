@@ -72,6 +72,8 @@ type SealedStore struct {
 var (
 	_ Store   = (*SealedStore)(nil)
 	_ Locator = (*SealedStore)(nil)
+
+	_ MultiLocator = (*SealedStore)(nil)
 )
 
 // Location returns the location of Blobs when it reports one, so a file-backed
@@ -81,6 +83,19 @@ func (s *SealedStore) Location() string {
 		return l.Location()
 	}
 	return ""
+}
+
+// Locations returns the locations of Blobs and Keys that report one, so a
+// caller can check both for unsafe locations. A data key store that is not
+// file-backed (a KeychainStore) contributes nothing.
+func (s *SealedStore) Locations() []string {
+	var out []string
+	for _, st := range []Store{s.Blobs, s.Keys} {
+		if l, ok := st.(Locator); ok && l.Location() != "" {
+			out = append(out, l.Location())
+		}
+	}
+	return out
 }
 
 func (s *SealedStore) version() uint8 {
@@ -120,7 +135,7 @@ func (s *SealedStore) Put(ctx context.Context, key Key, value []byte) error {
 	}
 	header := []byte{sealedMagic[0], sealedMagic[1], sealedMagic[2], sealedFormat, version}
 	// The random-nonce AEAD generates a fresh nonce and prepends it.
-	envelope := aead.Seal(bytes.Clone(header), nil, value, associatedData(header, key)) //nolint:gosec // G407 false positive: the random-nonce AEAD ignores the nonce argument and generates its own
+	envelope := aead.Seal(bytes.Clone(header), nil, value, associatedData(header, key)) //nolint:gosec // G407 false positive: NewGCMWithRandomNonce requires an empty nonce (it panics otherwise) and generates its own
 	if err := s.Blobs.Put(ctx, key, envelope); err != nil {
 		return fmt.Errorf("put sealed secret: %w", err)
 	}

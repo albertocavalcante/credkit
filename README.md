@@ -122,11 +122,13 @@ Commands a CLI usually needs:
 |---|---|
 | `auth status` | `p.Status(ctx)`: presence, source, expiry, identity, freshness; never signs in, renews or exposes the session |
 | `auth login` (force) | `p.AcquireFresh(ctx)`: ignores the cache and renewal, signs in, replaces the entry |
-| `auth logout` | `p.Forget(ctx)`: deletes the entry under the lock; idempotent |
+| `auth logout` | `p.Forget(ctx)`: deletes the entry under the lock; idempotent. `p.ForgetWithWarnings(ctx)` also reports `ErrLockUnavailable` |
 
 `Classify` also sees errors from `Renew`, with the cached session. `Finish` keeps
 working when the context is cancelled (Ctrl-C does not lose a `Discard`), bounded
-by `LockWait`.
+by `CleanupWait` (default: the smaller of `LockWait` and 10 seconds, so a long
+`LockWait` for interactive sign-in does not make a cancelled `Finish` hang). A
+`Finish` that ran without the lock adds `ErrLockUnavailable` to `l.Warnings()`.
 
 Encryption is opt-in. Wrap any store in a `secret.SealedStore`; the 32-byte data
 key lives in a separate store, typically the macOS Keychain, so it stays well
@@ -161,6 +163,13 @@ Notes:
   or a cloud-synced folder (iCloud, Dropbox, OneDrive, Google Drive) unless
   `AllowUnsafeLocation` is set; expose that as an end-user override. A home
   directory that is itself a work tree (dotfiles) does not count.
+- For a `SealedStore`, both the blob directory and a file-backed data key
+  directory are checked (`secret.MultiLocator`).
+- `store.CreateSecureAt` (used by `FileStore.Create` for the data key) hard-links
+  a staged file into place. On filesystems without hard links (exFAT, some SMB
+  and FUSE mounts) it falls back to an exclusive create, which is still
+  create-only but lets a reader see a partial file; abandoned staging files are
+  swept after ten minutes, and when the credential is removed.
 - `Lease`, `lease.Secret` and the session never print through `fmt`, `slog` or
   JSON; use `l.Session()` deliberately.
 - The stored envelope has a format version. An older binary treats a newer

@@ -14,7 +14,7 @@ import (
 
 func TestFileStoreLifecycle(t *testing.T) {
 	backend := secret.FileStore{Dir: filepath.Join(t.TempDir(), "secrets")}
-	key := secret.Key{Service: "meliboot", Account: "app-secret"}
+	key := secret.Key{Service: "credkit-test", Account: "app-secret"}
 	want := []byte("top-secret")
 	if err := backend.Put(t.Context(), key, want); err != nil {
 		t.Fatalf("Put() error = %v", err)

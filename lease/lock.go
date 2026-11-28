@@ -3,6 +3,7 @@ package lease
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"time"
 )
@@ -49,6 +50,11 @@ func acquire(ctx context.Context, f *os.File, wait time.Duration) (*fileLock, er
 		}
 		select {
 		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				// A deadline racing LockWait (such as Finish's cleanup bound)
+				// is still a lock timeout; keep the context error matchable.
+				return nil, fmt.Errorf("%w: %w", ErrLockTimeout, ctx.Err())
+			}
 			return nil, ctx.Err()
 		case <-expired:
 			return nil, ErrLockTimeout
