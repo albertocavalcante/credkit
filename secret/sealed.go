@@ -113,7 +113,7 @@ func (s *SealedStore) Put(ctx context.Context, key Key, value []byte) error {
 	if err != nil {
 		return err
 	}
-	header := []byte{sealedMagic[0], sealedMagic[1], sealedMagic[2], sealedFormat, byte(version)}
+	header := []byte{sealedMagic[0], sealedMagic[1], sealedMagic[2], sealedFormat, byte(version & 0xff)}
 	nonce := make([]byte, aead.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return fmt.Errorf("seal secret: %w", err)
@@ -214,10 +214,10 @@ func (s *SealedStore) loadOrCreateKey(ctx context.Context, version int) ([]byte,
 		return nil, fmt.Errorf("get sealed data key: %w", err)
 	}
 	fresh := make([]byte, sealedDataKeyLen)
-	if _, err := rand.Read(fresh); err != nil {
+	if _, err = rand.Read(fresh); err != nil {
 		return nil, fmt.Errorf("generate sealed data key: %w", err)
 	}
-	if err := s.Keys.Put(ctx, ref, fresh); err != nil {
+	if err = s.Keys.Put(ctx, ref, fresh); err != nil {
 		return nil, fmt.Errorf("put sealed data key: %w", err)
 	}
 	// Use what the store now holds, so a lost cross-process race still seals

@@ -220,20 +220,20 @@ func (p *Provider[S]) Acquire(ctx context.Context) (*Lease[S], error) {
 		return p.lease(e.sess, e.payload, FromCache, warnings), nil
 	}
 	if ok && p.cfg.Renew != nil {
-		renewed, err := p.cfg.Renew(ctx, e.sess)
-		if err == nil && !p.identityOK(renewed) {
-			err = ErrIdentityMismatch
+		renewed, renewErr := p.cfg.Renew(ctx, e.sess)
+		if renewErr == nil && !p.identityOK(renewed) {
+			renewErr = ErrIdentityMismatch
 		}
-		if err == nil {
+		if renewErr == nil {
 			payload, encErr := p.cfg.Encode(renewed)
 			if encErr == nil {
 				p.save(ctx, payload, &warnings)
 				return p.lease(renewed, payload, Renewed, warnings), nil
 			}
-			err = fmt.Errorf("encode renewed session: %w", encErr)
+			renewErr = fmt.Errorf("encode renewed session: %w", encErr)
 		}
-		warnings = append(warnings, fmt.Errorf("%w: %w", ErrRenewFailed, err))
-		if p.cfg.Classify != nil && p.cfg.Classify(err) == Discard {
+		warnings = append(warnings, fmt.Errorf("%w: %w", ErrRenewFailed, renewErr))
+		if p.cfg.Classify != nil && p.cfg.Classify(renewErr) == Discard {
 			p.remove(ctx, &warnings)
 		}
 	}
@@ -293,31 +293,34 @@ func (p *Provider[S]) read(ctx context.Context, discard bool, warnings *[]error)
 	case errors.Is(err, secret.ErrNotFound):
 		return zero, false
 	case errors.Is(err, secret.ErrSealedCorrupt):
-		return p.drop(ctx, discard, warnings, ErrCorruptEntry)
+		p.drop(ctx, discard, warnings, ErrCorruptEntry)
+		return zero, false
 	default:
 		*warnings = append(*warnings, fmt.Errorf("%w: read: %w", ErrBackendUnavailable, err))
 		return zero, false
 	}
 	var env envelope
 	if json.Unmarshal(raw, &env) != nil || env.Version != envelopeVersion {
-		return p.drop(ctx, discard, warnings, ErrCorruptEntry)
+		p.drop(ctx, discard, warnings, ErrCorruptEntry)
+		return zero, false
 	}
 	sess, err := p.cfg.Decode(env.Session)
 	if err != nil {
-		return p.drop(ctx, discard, warnings, ErrCorruptEntry)
+		p.drop(ctx, discard, warnings, ErrCorruptEntry)
+		return zero, false
 	}
 	if !p.identityOK(sess) {
-		return p.drop(ctx, discard, warnings, ErrIdentityMismatch)
+		p.drop(ctx, discard, warnings, ErrIdentityMismatch)
+		return zero, false
 	}
 	return entry[S]{sess: sess, payload: env.Session, renewNext: env.RenewNext}, true
 }
 
-func (p *Provider[S]) drop(ctx context.Context, discard bool, warnings *[]error, reason error) (entry[S], bool) {
+func (p *Provider[S]) drop(ctx context.Context, discard bool, warnings *[]error, reason error) {
 	*warnings = append(*warnings, reason)
 	if discard {
 		p.remove(ctx, warnings)
 	}
-	return entry[S]{}, false
 }
 
 func (p *Provider[S]) remove(ctx context.Context, warnings *[]error) {
