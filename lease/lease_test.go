@@ -1042,3 +1042,67 @@ func TestUnsafeStoreLocationRefusedUnlessAllowed(t *testing.T) {
 		t.Fatalf("safe store refused: %v", err)
 	}
 }
+
+func TestUnsafeKeyStoreLocationRefused(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sealed := &secret.SealedStore{
+		Blobs:      secret.FileStore{Dir: filepath.Join(t.TempDir(), "blobs")},
+		Keys:       secret.FileStore{Dir: filepath.Join(repo, "keys")},
+		KeyService: "mycli.example.com",
+	}
+	cfg := lease.Config[session]{
+		Store: sealed, Key: testKey, LockDir: filepath.Join(t.TempDir(), "locks"), Codec: lease.JSONCodec[session]{},
+		SignIn: func(context.Context) (session, error) { return session{}, nil },
+	}
+	if _, err := lease.New(cfg); !errors.Is(err, store.ErrUnsafeLocation) {
+		t.Fatalf("New() = %v, want ErrUnsafeLocation for the data key directory", err)
+	}
+	cfg.AllowUnsafeLocation = true
+	if _, err := lease.New(cfg); err != nil {
+		t.Fatalf("New() with opt-out = %v", err)
+	}
+}
+
+// A long LockWait (for interactive sign-in) must not make a canceled Finish
+// hang: the detached cleanup has its own bound.
+func TestFinishCleanupBoundedSeparatelyFromLockWait(t *testing.T) {
+	shared := filepath.Join(t.TempDir(), "locks")
+	h := newHarness(t, newMem(), func(c *lease.Config[session]) {
+		c.LockDir = shared
+		c.LockWait = time.Hour
+		c.CleanupWait = 150 * time.Millisecond
+	})
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, release := make(chan struct{}), make(chan struct{})
+	holder := newHarness(t, newMem(), func(c *lease.Config[session]) {
+		c.LockDir = shared
+		c.SignIn = func(context.Context) (session, error) {
+			close(started)
+			<-release
+			return session{User: "alice", Token: "x", Expires: t0.Add(time.Hour)}, nil
+		}
+	})
+	done := make(chan error, 1)
+	go func() { _, err := holder.provider.AcquireFresh(t.Context()); done <- err }()
+	<-started
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	begin := time.Now()
+	// The cleanup deadline, not the hour-long LockWait, ends the wait.
+	if err := l.Finish(ctx, errRejected); !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, lease.ErrLockTimeout) {
+		t.Fatalf("Finish() = %v, want a timeout", err)
+	}
+	if took := time.Since(begin); took > 10*time.Second {
+		t.Fatalf("Finish took %v, want it bounded by CleanupWait", took)
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

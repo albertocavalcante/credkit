@@ -41,6 +41,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -114,6 +115,11 @@ func (s Source) String() string {
 // is zero.
 const DefaultLockWait = 30 * time.Second
 
+// DefaultCleanupWait bounds the detached cleanup of Finish and Forget when
+// Config.CleanupWait is zero and LockWait is longer or unbounded. A shorter
+// LockWait bounds it instead.
+const DefaultCleanupWait = 10 * time.Second
+
 // Codec converts a session to and from bytes. Decode errors mark the entry
 // corrupt; their text is never surfaced.
 type Codec[S any] interface {
@@ -139,7 +145,8 @@ func (JSONCodec[S]) Decode(b []byte) (S, error) {
 type Config[S any] struct {
 	// Store holds the encoded sessions: a secret.FileStore for plain storage
 	// or a *secret.SealedStore for encryption at rest. A store that reports a
-	// directory (secret.Locator) is checked like LockDir.
+	// directory (secret.Locator, or every directory of a secret.MultiLocator
+	// such as a SealedStore's blobs and data keys) is checked like LockDir.
 	Store secret.Store
 	// Key names the entry. Use one Key per portal and identity. It follows
 	// the same rules as every secret.Store key.
@@ -160,6 +167,12 @@ type Config[S any] struct {
 	// LockWait bounds the wait for the lock. Zero means DefaultLockWait; a
 	// negative value waits until the context ends.
 	LockWait time.Duration
+	// CleanupWait bounds the storage cleanup of Finish and Forget, which keeps
+	// running after its context is canceled (so Ctrl-C still records a
+	// Discard). Zero means the smaller of LockWait and DefaultCleanupWait, so a
+	// long LockWait for interactive sign-in does not make a canceled Finish
+	// hang; a negative value is treated like zero.
+	CleanupWait time.Duration
 
 	// Codec encodes and decodes sessions.
 	Codec Codec[S]
@@ -215,8 +228,8 @@ func New[S any](cfg Config[S]) (*Provider[S], error) {
 		if err := store.CheckSafeLocation(cfg.LockDir); err != nil {
 			return nil, err
 		}
-		if loc, ok := cfg.Store.(secret.Locator); ok && loc.Location() != "" {
-			if err := store.CheckSafeLocation(loc.Location()); err != nil {
+		for _, dir := range storeLocations(cfg.Store) {
+			if err := store.CheckSafeLocation(dir); err != nil {
 				return nil, err
 			}
 		}
@@ -232,6 +245,24 @@ func New[S any](cfg Config[S]) (*Provider[S], error) {
 		cfg:      cfg,
 		lockPath: filepath.Join(cfg.LockDir, hex.EncodeToString(digest[:16])+".lock"),
 	}, nil
+}
+
+// storeLocations lists the directories st keeps secrets in: every one a
+// secret.MultiLocator reports, else the single secret.Locator location.
+func storeLocations(st secret.Store) []string {
+	if m, ok := st.(secret.MultiLocator); ok {
+		var dirs []string
+		for _, dir := range m.Locations() {
+			if dir != "" {
+				dirs = append(dirs, dir)
+			}
+		}
+		return dirs
+	}
+	if l, ok := st.(secret.Locator); ok && l.Location() != "" {
+		return []string{l.Location()}
+	}
+	return nil
 }
 
 // envelope is the stored form: the caller's bytes plus provider state.
@@ -467,12 +498,14 @@ func (p *Provider[S]) lease(sess S, payload []byte, src Source, warnings []error
 }
 
 // cleanupContext detaches storage cleanup from cancellation, so an interrupted
-// CLI still records a Discard, but bounds it by LockWait (DefaultLockWait when
-// that waits forever).
+// CLI still records a Discard, but bounds it by CleanupWait.
 func (p *Provider[S]) cleanupContext(ctx context.Context) (context.Context, context.CancelFunc) {
-	wait := p.cfg.LockWait
-	if wait < 0 {
-		wait = DefaultLockWait
+	wait := p.cfg.CleanupWait
+	if wait <= 0 {
+		wait = DefaultCleanupWait
+		if p.cfg.LockWait > 0 && p.cfg.LockWait < wait {
+			wait = p.cfg.LockWait
+		}
 	}
 	return context.WithTimeout(context.WithoutCancel(ctx), wait)
 }
@@ -519,22 +552,32 @@ func (p *Provider[S]) Status(ctx context.Context) Status {
 }
 
 // Forget deletes the cached session under the lock, for a logout command. It
-// is idempotent. The cleanup is not canceled by ctx once started.
+// is idempotent. The cleanup is not canceled by ctx once started, and is
+// bounded by Config.CleanupWait. Where locking is unavailable it deletes
+// without the lock and says nothing; use ForgetWithWarnings to learn that.
 func (p *Provider[S]) Forget(ctx context.Context) error {
+	_, err := p.ForgetWithWarnings(ctx)
+	return err
+}
+
+// ForgetWithWarnings is Forget that also returns the non-fatal conditions met:
+// ErrLockUnavailable when the delete ran without cross-process exclusion.
+func (p *Provider[S]) ForgetWithWarnings(ctx context.Context) ([]error, error) {
 	cctx, cancel := p.cleanupContext(ctx)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
-	lock, err := p.lock(cctx, nil)
+	var warnings []error
+	lock, err := p.lock(cctx, &warnings)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer lock.release()
 	if err := p.cfg.Store.Delete(cctx, p.cfg.Key); err != nil {
-		return fmt.Errorf("%w: delete: %w", ErrBackendUnavailable, err)
+		return warnings, fmt.Errorf("%w: delete: %w", ErrBackendUnavailable, err)
 	}
-	return nil
+	return warnings, nil
 }
 
 // Lease is a session on loan from a Provider. Its fmt, JSON and slog output is
@@ -548,6 +591,7 @@ type leaseState[S any] struct {
 	sess     Secret[S]
 	payload  []byte
 	src      Source
+	mu       sync.Mutex // guards warnings
 	warnings []error
 	done     atomic.Bool
 	used     atomic.Bool
@@ -562,8 +606,13 @@ func (l *Lease[S]) Source() Source { return l.st.src }
 // Warnings lists non-fatal problems met while acquiring: a corrupt entry that
 // was discarded, an identity mismatch, a failed renewal, an unavailable store
 // or lock. Each wraps one of the package's sentinels. Empty means a clean
-// acquisition.
-func (l *Lease[S]) Warnings() []error { return append([]error(nil), l.st.warnings...) }
+// acquisition. A Finish that had to run without the lock appends
+// ErrLockUnavailable.
+func (l *Lease[S]) Warnings() []error {
+	l.st.mu.Lock()
+	defer l.st.mu.Unlock()
+	return append([]error(nil), l.st.warnings...)
+}
 
 // Used reports whether Finish was called with a nil error.
 func (l *Lease[S]) Used() bool { return l.st.used.Load() }
@@ -576,7 +625,7 @@ func (l *Lease[S]) Used() bool { return l.st.used.Load() }
 // destroyed, and a lease whose save failed never touches the older entry.
 //
 // Storage work is not canceled with ctx (so Ctrl-C does not lose a Discard)
-// but is bounded by LockWait. The returned error concerns storage (lock
+// but is bounded by Config.CleanupWait. The returned error concerns storage (lock
 // timeout, backend failure) and is never the err passed in; after such an
 // error Finish may be called again. After success, further calls are no-ops.
 func (l *Lease[S]) Finish(ctx context.Context, err error) error {
@@ -594,15 +643,22 @@ func (l *Lease[S]) Finish(ctx context.Context, err error) error {
 	}
 	cctx, cancel := st.p.cleanupContext(ctx)
 	defer cancel()
-	if storeErr := st.apply(cctx, outcome); storeErr != nil {
+	var warnings []error
+	storeErr := st.apply(cctx, outcome, &warnings)
+	if len(warnings) > 0 {
+		st.mu.Lock()
+		st.warnings = append(st.warnings, warnings...)
+		st.mu.Unlock()
+	}
+	if storeErr != nil {
 		st.done.Store(false)
 		return storeErr
 	}
 	return nil
 }
 
-func (st *leaseState[S]) apply(ctx context.Context, outcome Outcome) error {
-	lock, err := st.p.lock(ctx, nil)
+func (st *leaseState[S]) apply(ctx context.Context, outcome Outcome, warnings *[]error) error {
+	lock, err := st.p.lock(ctx, warnings)
 	if err != nil {
 		return err
 	}
