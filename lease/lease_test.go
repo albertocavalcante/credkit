@@ -56,6 +56,8 @@ type memStore struct {
 	failGet, failPut error
 	failDelete       error
 	puts, deletes    int
+	gets             int
+	getErrAt         map[int]error // fails only the nth Get (1-based)
 }
 
 func newMem() *memStore { return &memStore{data: map[secret.Key][]byte{}} }
@@ -82,6 +84,10 @@ func (m *memStore) Get(ctx context.Context, k secret.Key) ([]byte, error) {
 	defer m.mu.Unlock()
 	if m.failGet != nil {
 		return nil, m.failGet
+	}
+	m.gets++
+	if err := m.getErrAt[m.gets]; err != nil {
+		return nil, err
 	}
 	v, ok := m.data[k]
 	if !ok {
