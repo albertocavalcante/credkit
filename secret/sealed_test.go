@@ -248,3 +248,20 @@ func TestFileStoreCreateIsCreateOnly(t *testing.T) {
 	var _ secret.Creator = fs
 	var _ secret.Locator = fs
 }
+
+func TestSealedStoreLocationsReportBlobsAndFileKeys(t *testing.T) {
+	blobs, keys := t.TempDir(), t.TempDir()
+	both := &secret.SealedStore{Blobs: secret.FileStore{Dir: blobs}, Keys: secret.FileStore{Dir: keys}, KeyService: keyService}
+	if got := both.Locations(); len(got) != 2 || got[0] != blobs || got[1] != keys {
+		t.Fatalf("Locations() = %v, want blobs and keys", got)
+	}
+	// A key store that is not file-backed (like the Keychain) adds nothing.
+	one := &secret.SealedStore{Blobs: secret.FileStore{Dir: blobs}, Keys: newMem(), KeyService: keyService}
+	if got := one.Locations(); len(got) != 1 || got[0] != blobs {
+		t.Fatalf("Locations() = %v, want only blobs", got)
+	}
+	if got := one.Location(); got != blobs {
+		t.Fatalf("Location() = %q, want blobs", got)
+	}
+	var _ secret.MultiLocator = one
+}

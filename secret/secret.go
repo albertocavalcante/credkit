@@ -49,10 +49,19 @@ type Store interface {
 
 // Creator is an optional Store capability: store a value only if the key is
 // absent, returning ErrExists otherwise, without replacing the existing value.
+// Storing a value identical to the existing one is not a conflict and returns
+// nil (KeychainStore cannot tell the two cases apart without reading back).
 // SealedStore uses it so two processes creating the first data key cannot
 // overwrite each other. FileStore and KeychainStore implement it.
 type Creator interface {
 	Create(context.Context, Key, []byte) error
+}
+
+// MultiLocator is an optional Store capability for a store that spans several
+// directories, such as SealedStore (blobs and data keys). Empty entries are
+// ignored. A caller that checks locations should prefer it over Locator.
+type MultiLocator interface {
+	Locations() []string
 }
 
 // Locator is an optional Store capability: report the filesystem directory that
@@ -214,7 +223,9 @@ func (s KeychainStore) Put(ctx context.Context, key Key, value []byte) error {
 // Create adds a generic-password item only if none exists. Interactive mode
 // reports failures with exit status 0, so a duplicate is detected by reading
 // the item back: a different value means another writer got there first and
-// Create returns ErrExists without having replaced it.
+// Create returns ErrExists without having replaced it, while an identical value
+// returns nil. A duplicate reported through exit status 45 is handled the same
+// way.
 func (s KeychainStore) Create(ctx context.Context, key Key, value []byte) error {
 	return s.put(ctx, key, value, false)
 }
@@ -237,7 +248,15 @@ func (s KeychainStore) put(ctx context.Context, key Key, value []byte, update bo
 		return fmt.Errorf("put keychain secret: %w", ErrValueTooLarge)
 	}
 	if _, err := s.run(ctx, []byte(script), "-i"); err != nil {
-		return fmt.Errorf("put keychain secret: %w", err)
+		if update || !isDuplicateExit(err) {
+			return fmt.Errorf("put keychain secret: %w", err)
+		}
+		// The tool reported the duplicate by exit status: an identical value is
+		// not a conflict, anything else (or an unreadable item) is ErrExists.
+		if got, getErr := s.Get(ctx, key); getErr == nil && bytes.Equal(got, value) {
+			return nil
+		}
+		return ErrExists
 	}
 	got, err := s.Get(ctx, key)
 	if err == nil && !update && !bytes.Equal(got, value) {
@@ -384,6 +403,12 @@ func validateKey(key Key) error {
 		return ErrInvalidKey
 	}
 	return nil
+}
+
+// isDuplicateExit reports security's errSecDuplicateItem exit status (45).
+func isDuplicateExit(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() == 45
 }
 
 func isNotFoundExit(err error) bool {
