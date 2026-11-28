@@ -14,10 +14,11 @@ credkit provides the building blocks for multi-profile credential storage, resol
 | Package | Purpose |
 |---------|---------|
 | [`store`](store/) | Secure file I/O with XDG Base Directory compliance (0600/0700 permissions) |
-| [`secret`](secret/) | Opaque secret storage backed by the macOS Keychain or secure files |
+| [`secret`](secret/) | Opaque secret storage backed by the macOS Keychain or secure files, with opt-in AES-256-GCM sealing |
 | [`resolve`](resolve/) | Configurable credential resolution chain (flag > env > profile > prompt) |
 | [`profile`](profile/) | Multi-profile CRUD with JSON storage and credential management |
 | [`session`](session/) | TTL-based session caching for vault/provider keys |
+| [`lease`](lease/) | Persist and reuse a signed-in session until it expires: cache, renew, sign in, with locking |
 | [`token`](token/) | Token ledger for expiry monitoring and rotation planning |
 | [`audit`](audit/) | Append-only JSON-lines audit log for credential operations |
 | [`oauth`](oauth/) | OAuth authorization-code, PKCE, callback, and refresh primitives |
@@ -53,6 +54,88 @@ result, err := chain.Resolve()
 // result.Value = "the-token"
 // result.Source = "env:SONAR_TOKEN,SONARCLOUD_TOKEN"
 ```
+
+### Reusing a Signed-In Session (`lease`)
+
+`lease` keeps an authenticated web session on disk and reuses it until it
+expires. It is portal-agnostic and generic over your session type.
+
+```mermaid
+flowchart LR
+    A[Acquire] --> B{Cached session valid<br/>for the margin?}
+    B -- yes --> L[Lease]
+    B -- no --> C{Renew set<br/>and succeeds?}
+    C -- yes --> S[Save] --> L
+    C -- no --> D[SignIn] --> S
+    L --> F["Finish(err): Keep / Discard / RenewNext"]
+```
+
+Plain storage is the default. A `secret.FileStore` writes 0600 files in a 0700
+directory:
+
+```go
+type Session struct {
+    User    string    `json:"user"`
+    Cookie  string    `json:"cookie"`
+    Expires time.Time `json:"expires"`
+}
+
+dir, _ := store.XDGConfigDir("mycli")
+p, err := lease.New(lease.Config[Session]{
+    Store:            secret.FileStore{Dir: filepath.Join(dir, "sessions")},
+    Key:              secret.Key{Service: "portal.example.com", Account: "alice"},
+    LockDir:          filepath.Join(dir, "locks"),
+    Margin:           2 * time.Minute,
+    Encode:           func(s Session) ([]byte, error) { return json.Marshal(s) },
+    Decode:           func(b []byte) (s Session, err error) { return s, json.Unmarshal(b, &s) },
+    Expiry:           func(s Session) (time.Time, bool) { return s.Expires, !s.Expires.IsZero() },
+    Identity:         func(s Session) string { return s.User },
+    ExpectedIdentity: "alice",
+    SignIn:           func(ctx context.Context) (Session, error) { return portal.Login(ctx) },
+    Classify: func(err error) lease.Outcome {
+        switch {
+        case errors.Is(err, portal.ErrUnauthorized):
+            return lease.Discard // the server rejected the session
+        default:
+            return lease.Keep // maintenance, network errors, timeouts
+        }
+    },
+})
+
+l, err := p.Acquire(ctx)
+if err != nil {
+    return err
+}
+for _, w := range l.Warnings() { // corrupt entry, unavailable store, ...
+    fmt.Fprintln(os.Stderr, "warning:", w)
+}
+err = portal.Do(ctx, l.Session())
+_ = l.Finish(ctx, err) // Discard deletes the cached session, Keep leaves it
+```
+
+Encryption is opt-in. Wrap any store in a `secret.SealedStore`; the 32-byte data
+key lives in a separate store, typically the macOS Keychain, so it stays well
+under the 4095-byte `security -i` line limit (`KeychainStore.Put` returns
+`secret.ErrValueTooLarge` for larger values, so keep blobs in a `FileStore`):
+
+```go
+sealed := &secret.SealedStore{
+    Blobs: secret.FileStore{Dir: filepath.Join(dir, "sessions")},
+    Keys:  secret.KeychainStore{}, // data key "key-v1" under service "credkit.sealed"
+}
+// Use `sealed` as lease.Config.Store. A blob that cannot be opened returns
+// secret.ErrSealedCorrupt and the provider treats the entry as absent.
+```
+
+Notes:
+
+- A second process that needs a new session waits (bounded by `LockWait`) on an
+  advisory `flock`/`LockFileEx` lock, then re-reads what the first saved.
+- `Config.LockDir` is refused inside a git work tree or a cloud-synced folder
+  (iCloud, Dropbox, OneDrive, Google Drive) unless `AllowUnsafeLocation` is set.
+  Run `store.CheckSafeLocation` on your `FileStore` directory for the same guard.
+- `Lease`, `lease.Secret` and the session never print through `fmt`, `slog` or
+  JSON; use `l.Session()` deliberately.
 
 ### Profile Management
 

@@ -12,6 +12,7 @@ credkit (`github.com/albertocavalcante/credkit`) is a shared Go library of crede
 | `resolve` | Configurable credential resolution chain (flag > env > profile > prompt) |
 | `profile` | Multi-profile CRUD with JSON storage and credential management |
 | `session` | TTL-based session caching for vault/provider keys |
+| `lease` | Generic layered session provider: cache, renew, sign in, file lock, redaction |
 | `token` | Token ledger for expiry monitoring and rotation planning |
 | `audit` | Append-only JSON-lines audit log for credential operations |
 | `sts` | STS Provider interface, recoverable token rotation, health checks |
