@@ -27,6 +27,11 @@ var (
 	ErrInvalidKey = errors.New("invalid secret key")
 	// ErrAmbiguousEncoding requires an explicit legacy decoding policy.
 	ErrAmbiguousEncoding = errors.New("ambiguous legacy keychain encoding")
+	// ErrExists is returned by Creator.Create when the key already holds a value.
+	ErrExists = errors.New("secret already exists")
+	// ErrValueTooLarge is returned when a value cannot be delivered to the
+	// macOS `security -i` parser, which reads at most 4095 bytes per line.
+	ErrValueTooLarge = errors.New("secret value too large for keychain command line")
 )
 
 // Key identifies a secret without containing secret material.
@@ -42,11 +47,52 @@ type Store interface {
 	Delete(context.Context, Key) error
 }
 
+// Creator is an optional Store capability: store a value only if the key is
+// absent, returning ErrExists otherwise, without replacing the existing value.
+// SealedStore uses it so two processes creating the first data key cannot
+// overwrite each other. FileStore and KeychainStore implement it.
+type Creator interface {
+	Create(context.Context, Key, []byte) error
+}
+
+// Locator is an optional Store capability: report the filesystem directory that
+// holds the values, so callers can refuse unsafe locations. An empty result
+// means the store is not file-backed. FileStore and SealedStore implement it.
+type Locator interface {
+	Location() string
+}
+
+// ValidateKey reports ErrInvalidKey when key omits its service or account or
+// contains NUL, CR or LF. Every Store applies the same rules.
+func ValidateKey(key Key) error { return validateKey(key) }
+
 // FileStore persists each value in a dedicated private file. It is a portable
 // fallback for hosts without an OS credential store. POSIX modes are owner-only;
 // Windows requires pre-provisioned private ACLs as documented by package store.
 type FileStore struct {
 	Dir string
+}
+
+// Location returns the directory holding the secret files.
+func (s FileStore) Location() string { return s.Dir }
+
+// Create stores a file-backed secret only if it does not exist yet; otherwise
+// it returns ErrExists and leaves the existing file untouched.
+func (s FileStore) Create(ctx context.Context, key Key, value []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path, err := s.path(key)
+	if err != nil {
+		return err
+	}
+	if err := store.CreateSecureAt(s.Dir, filepath.Base(path), value); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return ErrExists
+		}
+		return fmt.Errorf("create file secret: %w", err)
+	}
+	return nil
 }
 
 // Put replaces a file-backed secret using the staged storage operation.
@@ -143,14 +189,37 @@ const encodedPrefix = "b64:"
 // encodedKind is metadata, separate from arbitrary legacy password bytes.
 const encodedKind = "credkit.base64.v1"
 
+// maxCommandLine is the longest line, including its newline, that
+// `security -i` reads without truncating. Longer input would be silently split
+// into a truncated write followed by a garbage command, so Put refuses first.
+// The figure comes from the go-keyring project and Apple's open-source
+// security tool (a 4096-byte read buffer); it has not been verified against a
+// real security binary by this package's tests.
+const maxCommandLine = 4095
+
 // Put creates or updates a generic-password item.
 //
 // The secret is delivered to `security -i` on stdin, never in process
 // arguments. `security add-generic-password -w` with no value reads the
 // password from the controlling terminal (it prompts), not from stdin, so it
 // cannot be used non-interactively. Interactive mode also exits 0 when the
-// command fails, so Put reads the item back to confirm the write.
+// command fails, so Put reads the item back to confirm the write. Because
+// `security -i` reads at most 4095 bytes per line, Put returns ErrValueTooLarge
+// for a value whose command line would exceed that; the base64 encoding makes
+// the limit roughly 3 KB of raw value. Keep large blobs in a FileStore.
 func (s KeychainStore) Put(ctx context.Context, key Key, value []byte) error {
+	return s.put(ctx, key, value, true)
+}
+
+// Create adds a generic-password item only if none exists. Interactive mode
+// reports failures with exit status 0, so a duplicate is detected by reading
+// the item back: a different value means another writer got there first and
+// Create returns ErrExists without having replaced it.
+func (s KeychainStore) Create(ctx context.Context, key Key, value []byte) error {
+	return s.put(ctx, key, value, false)
+}
+
+func (s KeychainStore) put(ctx context.Context, key Key, value []byte, update bool) error {
 	if s.LegacyEncoding < LegacyRejectAmbiguous || s.LegacyEncoding > LegacyBase64 {
 		return errors.New("invalid legacy encoding policy")
 	}
@@ -158,12 +227,22 @@ func (s KeychainStore) Put(ctx context.Context, key Key, value []byte) error {
 		return err
 	}
 	encoded := encodedPrefix + base64.StdEncoding.EncodeToString(value)
+	flags := " -D " + encodedKind + " -w "
+	if update {
+		flags = " -D " + encodedKind + " -U -w "
+	}
 	script := "add-generic-password -a " + quoteArg(key.Account) +
-		" -s " + quoteArg(key.Service) + " -D " + encodedKind + " -U -w " + encoded + "\n"
+		" -s " + quoteArg(key.Service) + flags + encoded + "\n"
+	if len(script) > maxCommandLine {
+		return fmt.Errorf("put keychain secret: %w", ErrValueTooLarge)
+	}
 	if _, err := s.run(ctx, []byte(script), "-i"); err != nil {
 		return fmt.Errorf("put keychain secret: %w", err)
 	}
 	got, err := s.Get(ctx, key)
+	if err == nil && !update && !bytes.Equal(got, value) {
+		return ErrExists
+	}
 	if err != nil || !bytes.Equal(got, value) {
 		return errors.New("put keychain secret: write could not be verified")
 	}
@@ -263,6 +342,9 @@ func (s KeychainStore) run(ctx context.Context, input []byte, args ...string) ([
 		commandContext = exec.CommandContext
 	}
 	cmd := commandContext(ctx, executable, args...)
+	if s.CommandContext == nil {
+		cmd.Env = minimalEnv()
+	}
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
 	}
@@ -272,6 +354,19 @@ func (s KeychainStore) run(ctx context.Context, input []byte, args ...string) ([
 		return nil, err
 	}
 	return stdout.Bytes(), nil
+}
+
+// minimalEnv is the environment given to the default security child. It keeps
+// only what the tool needs to locate the login keychain, so unrelated secrets
+// in the parent environment are not inherited.
+func minimalEnv() []string {
+	env := []string{"PATH=/usr/bin:/bin"}
+	for _, name := range []string{"HOME", "USER", "LOGNAME"} {
+		if v, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+v)
+		}
+	}
+	return env
 }
 
 // quoteArg double-quotes a value for the `security -i` command parser.

@@ -39,6 +39,21 @@ func XDGConfigDir(appName string) (string, error) {
 	return filepath.Join(configHome, appName), nil
 }
 
+// XDGStateDir returns the XDG state directory for the given app: $XDG_STATE_HOME
+// or ~/.local/state, plus the app name. Session caches and locks are
+// regenerable state, so prefer it over the config directory.
+func XDGStateDir(appName string) (string, error) {
+	stateHome := os.Getenv("XDG_STATE_HOME")
+	if stateHome == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory: %w", err)
+		}
+		stateHome = filepath.Join(home, ".local", "state")
+	}
+	return filepath.Join(stateHome, appName), nil
+}
+
 // EnsureDir creates a directory when needed and checks its security boundary.
 // POSIX modes are repaired to DirPerm. Windows requires a pre-provisioned private
 // ACL and never changes it; inherited ACLs on newly created directories are checked.

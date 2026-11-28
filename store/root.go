@@ -255,3 +255,69 @@ func OpenAppendSecure(path string) (*os.File, error) {
 	}
 	return f, nil
 }
+
+// OpenLockSecure opens a private regular file for read and write, creating it
+// when missing, for use as an advisory lock target. Unlike OpenAppendSecure the
+// handle keeps write-data access, which Windows requires for LockFileEx. The
+// parent directory is created private; existing symlinks and nonregular
+// targets are rejected. The caller owns closing the returned file.
+func OpenLockSecure(path string) (*os.File, error) {
+	dir := filepath.Dir(path)
+	if err := EnsureDir(dir); err != nil {
+		return nil, err
+	}
+	r, base, err := openParent(dir, filepath.Base(path), true)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = r.Close() }()
+	f, err := openManagedFile(r, base, os.O_RDWR, true)
+	if err != nil {
+		return nil, fmt.Errorf("open secure lock file: %w", err)
+	}
+	return f, nil
+}
+
+// CreateSecureAt stores data under a name that must not exist yet. The content
+// is staged privately and hard-linked into place, so readers never see a
+// partial file and a concurrent creator loses cleanly: the error wraps
+// [fs.ErrExist] and the existing file is untouched.
+func CreateSecureAt(rootDir, name string, data []byte) error {
+	r, base, err := openParent(rootDir, name, true)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = r.Close() }()
+	if _, err = regularInfo(r, base); err == nil {
+		return fmt.Errorf("create credential file: %w", fs.ErrExist)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("inspect destination: %w", err)
+	}
+	temporary := ".credkit-write-" + rand.Text()
+	f, err := r.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, FilePerm)
+	if err != nil {
+		return fmt.Errorf("create temporary credential file: %w", err)
+	}
+	defer func() { _ = r.Remove(temporary) }()
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect temporary credential file: %w", err)
+	}
+	if err := securePermissions(f, info, FilePerm, true); err != nil {
+		return fmt.Errorf("secure temporary credential file: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return fmt.Errorf("write credential file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("sync credential file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close credential file: %w", err)
+	}
+	if err := r.Link(temporary, base); err != nil {
+		return fmt.Errorf("create credential file: %w", err)
+	}
+	return nil
+}
