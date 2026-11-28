@@ -776,31 +776,42 @@ func TestRenewedSessionStillDueWarns(t *testing.T) {
 	}
 }
 
-// A renewal cut short by the caller's own context (Ctrl-C) must not hold off
-// early renewal for every other call; a timeout inside Renew, with the
-// caller's context still live, does.
+// A renewal cut short by the caller cancelling (Ctrl-C) must not hold off
+// early renewal for every other call. A timeout does, whether it is Renew's
+// own or the caller's deadline expiring: both say the service is slow.
 func TestCancelledRenewRecordsNoHoldOff(t *testing.T) {
 	cases := []struct {
 		name        string
 		refresh     bool // Refresh, else Acquire's early refresh
 		cancel      bool // Renew cancels the caller's context
+		deadline    bool // the caller's deadline expires during Renew
 		renewErr    error
 		wantHoldOff bool
 	}{
-		{"early refresh cancelled", false, true, context.Canceled, false},
-		{"refresh cancelled", true, true, context.Canceled, false},
-		{"early refresh internal timeout", false, false, context.DeadlineExceeded, true},
-		{"refresh internal timeout", true, false, context.DeadlineExceeded, true},
+		{"early refresh cancelled", false, true, false, context.Canceled, false},
+		{"refresh cancelled", true, true, false, context.Canceled, false},
+		{"early refresh internal timeout", false, false, false, context.DeadlineExceeded, true},
+		{"refresh internal timeout", true, false, false, context.DeadlineExceeded, true},
+		{"early refresh caller deadline", false, false, true, context.DeadlineExceeded, true},
+		{"refresh caller deadline", true, false, true, context.DeadlineExceeded, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newMem()
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
+			if tc.deadline {
+				ctx, cancel = context.WithTimeout(t.Context(), 100*time.Millisecond)
+				defer cancel()
+			}
 			h := newHarness(t, st, withRefreshAt, func(c *lease.Config[session]) {
-				c.Renew = func(context.Context, session) (session, error) {
+				c.Renew = func(rctx context.Context, _ session) (session, error) {
 					if tc.cancel {
 						cancel()
+					}
+					if tc.deadline {
+						<-rctx.Done() // a slow service outlasts the caller's deadline
+						return session{}, rctx.Err()
 					}
 					return session{}, tc.renewErr
 				}

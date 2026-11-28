@@ -155,8 +155,10 @@ with `ErrRenewFailed`.
 - After a failed early renewal, `Acquire` waits `RefreshRetry` (default one
   minute) before trying again, so an outage does not make every call wait on
   `Renew`. A successful renewal clears the hold-off. A renewal cut short by the
-  caller's own context (Ctrl-C) records no hold-off, and a stored hold-off
-  further away than `RefreshRetry` (the clock stepped back) is ignored.
+  caller cancelling (Ctrl-C) records no hold-off; an expired caller deadline
+  does. A stored hold-off further away than `RefreshRetry` (the clock stepped
+  back) is ignored, so use the same `RefreshRetry` in every process sharing a
+  `Key`.
 - A due session never waits for the lock: if another process holds it (for
   example a slow `Refresh`), the lock cannot be opened, or the store cannot be
   re-read, `Acquire` returns the cached session with an `ErrRefreshSkipped`

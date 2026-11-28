@@ -230,10 +230,12 @@ type Config[S any] struct {
 	RefreshAt func(S) (refreshAt time.Time, ok bool)
 	// RefreshRetry is how long Acquire holds off early renewal after one
 	// failed, so a service outage does not make every call wait on Renew.
-	// Refresh ignores it, and a successful renewal clears it. A failure caused
-	// by the caller's own context ending (Ctrl-C) records no hold-off. A stored
-	// hold-off further away than RefreshRetry (the clock stepped back) counts
-	// as expired. Zero means DefaultRefreshRetry; it must not be negative.
+	// Refresh ignores it, and a successful renewal clears it. A failure after
+	// the caller canceled its context (Ctrl-C) records no hold-off; one after
+	// the caller's deadline expired does. A stored hold-off further away than
+	// RefreshRetry (the clock stepped back) counts as expired, so use the same
+	// value in every process that shares a Key. Zero means
+	// DefaultRefreshRetry; it must not be negative.
 	//
 	// Keep it well below the server's idle timeout minus the lead RefreshAt
 	// gives: with a 30 minute idle timeout and RefreshAt 10 minutes after the
@@ -557,9 +559,10 @@ func (p *Provider[S]) recordRenewFailure(ctx context.Context, e entry[S], outcom
 		return
 	default:
 		flag := mode == renewExplicit && outcome == RenewNext
-		// A renewal cut short by the caller's own context (Ctrl-C) says
-		// nothing about the service, so it must not hold off other calls.
-		holdOff := p.cfg.RefreshAt != nil && ctx.Err() == nil
+		// A renewal cut short by the caller canceling (Ctrl-C) says nothing
+		// about the service, so it must not hold off other calls. A caller
+		// deadline that expired does: the service was slow.
+		holdOff := p.cfg.RefreshAt != nil && !errors.Is(ctx.Err(), context.Canceled)
 		if !flag && !holdOff {
 			return
 		}
