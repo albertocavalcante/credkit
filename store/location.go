@@ -18,6 +18,10 @@ var ErrUnsafeLocation = errors.New("unsafe credential location")
 // OneDrive, Google Drive, macOS Library/CloudStorage). The directory need not
 // exist; its deepest existing ancestor is resolved through symlinks first.
 //
+// A home directory that is itself a git work tree (a dotfiles repository) does
+// not count: only a work tree rooted below the home directory refuses. Outside
+// the home directory every enclosing work tree counts.
+//
 // The check is a heuristic guard against accidents, not a security boundary:
 // unrecognized sync tools and renamed folders pass. Callers that knowingly want
 // such a location should skip the check. The returned error wraps
@@ -33,7 +37,11 @@ func CheckSafeLocation(dir string) error {
 			return fmt.Errorf("%w: %s", ErrUnsafeLocation, reason)
 		}
 	}
+	home := resolvedHome()
 	for p := resolved; ; p = filepath.Dir(p) {
+		if home != "" && p == home {
+			break
+		}
 		if _, err := os.Lstat(filepath.Join(p, ".git")); err == nil {
 			return fmt.Errorf("%w: inside a git work tree", ErrUnsafeLocation)
 		}
@@ -42,6 +50,18 @@ func CheckSafeLocation(dir string) error {
 		}
 	}
 	return nil
+}
+
+func resolvedHome() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(home)
+	if err != nil {
+		return ""
+	}
+	return resolveExisting(abs)
 }
 
 // resolveExisting resolves symlinks in the deepest existing ancestor of path
