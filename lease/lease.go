@@ -12,6 +12,8 @@
 // renew such a session early, while it is still valid, and falls back to the
 // cached session if that renewal fails. Provider.Refresh renews the stored
 // session on demand and never signs in, so it can serve as a keep-alive.
+// "Refresh" in these names is renewal: both call the Renew callback, and their
+// failures are reported with ErrRenewFailed.
 //
 // The package knows nothing about any portal. It is generic over the caller's
 // session type S and takes callbacks for encoding, expiry, identity and
@@ -73,8 +75,13 @@ var (
 	ErrRenewFailed = errors.New("session renewal failed")
 	// ErrNoSession is returned by Refresh when there is no usable stored
 	// session to renew: none was saved, or it was corrupt or for another
-	// identity.
+	// identity. A store that cannot be read yields ErrBackendUnavailable
+	// instead.
 	ErrNoSession = errors.New("no stored session")
+	// ErrRefreshStillDue is a warning: Config.RefreshAt says a session just
+	// obtained from Renew or SignIn is already due for an early renewal, so
+	// RefreshAt is probably not derived from data that Renew updates.
+	ErrRefreshStillDue = errors.New("new session is already due for refresh")
 	// ErrLockUnavailable is a warning: advisory locking is unsupported here, so
 	// the call ran without cross-process exclusion.
 	ErrLockUnavailable = errors.New("session lock unavailable")
@@ -131,6 +138,10 @@ const DefaultLockWait = 30 * time.Second
 // Config.CleanupWait is zero and LockWait is longer or unbounded. A shorter
 // LockWait bounds it instead.
 const DefaultCleanupWait = 10 * time.Second
+
+// DefaultRefreshRetry is how long Acquire waits after a failed early renewal
+// before trying again, when Config.RefreshRetry is zero.
+const DefaultRefreshRetry = time.Minute
 
 // Codec converts a session to and from bytes. Decode errors mark the entry
 // corrupt; their text is never surfaced.
@@ -204,10 +215,18 @@ type Config[S any] struct {
 	// ends after a period of inactivity. Once ok is true and the clock reaches
 	// refreshAt, Acquire tries Renew once under the lock. If Renew fails and
 	// Classify does not say Discard, Acquire returns the still-valid cached
-	// session (with an ErrRenewFailed warning) instead of signing in. Derive
-	// refreshAt from data that Renew updates, or every Acquire renews.
-	// Optional; requires Renew. Nil never renews early.
+	// session (with an ErrRenewFailed warning) instead of signing in, and does
+	// not try again for RefreshRetry. If another process holds the lock or the
+	// store cannot be re-read, Acquire also returns the cached session with an
+	// ErrRenewFailed warning rather than waiting. Derive refreshAt from data
+	// that Renew updates, or every Acquire renews (Acquire warns with
+	// ErrRefreshStillDue). Optional; requires Renew. Nil never renews early.
 	RefreshAt func(S) (refreshAt time.Time, ok bool)
+	// RefreshRetry is how long Acquire holds off early renewal after one
+	// failed, so a service outage does not make every call wait on Renew.
+	// Refresh ignores it, and a successful renewal clears it. Zero means
+	// DefaultRefreshRetry; it must not be negative.
+	RefreshRetry time.Duration
 	// SignIn obtains a fresh session. Required.
 	SignIn func(context.Context) (S, error)
 	// Classify maps an error to an Outcome given the session it concerns. It
@@ -243,6 +262,8 @@ func New[S any](cfg Config[S]) (*Provider[S], error) {
 		return nil, fmt.Errorf("%w: ExpectedIdentity requires Identity", ErrInvalidConfig)
 	case cfg.RefreshAt != nil && cfg.Renew == nil:
 		return nil, fmt.Errorf("%w: RefreshAt requires Renew", ErrInvalidConfig)
+	case cfg.RefreshRetry < 0:
+		return nil, fmt.Errorf("%w: RefreshRetry must not be negative", ErrInvalidConfig)
 	}
 	if err := secret.ValidateKey(cfg.Key); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidConfig, err)
@@ -262,6 +283,9 @@ func New[S any](cfg Config[S]) (*Provider[S], error) {
 	}
 	if cfg.LockWait == 0 {
 		cfg.LockWait = DefaultLockWait
+	}
+	if cfg.RefreshRetry == 0 {
+		cfg.RefreshRetry = DefaultRefreshRetry
 	}
 	digest := sha256.Sum256([]byte(cfg.Key.Service + "\x00" + cfg.Key.Account))
 	return &Provider[S]{
@@ -294,7 +318,10 @@ type envelope struct {
 	RenewNext bool      `json:"renew_next,omitempty"`
 	Source    string    `json:"source,omitempty"`
 	SavedAt   time.Time `json:"saved_at,omitzero"`
-	Session   []byte    `json:"session"`
+	// RefreshRetryAt holds off early renewal after a failed one. Older
+	// binaries ignore it.
+	RefreshRetryAt time.Time `json:"refresh_retry_at,omitzero"`
+	Session        []byte    `json:"session"`
 }
 
 // envelopeVersion is the only stored format this release understands. A
@@ -303,21 +330,22 @@ type envelope struct {
 const envelopeVersion = 1
 
 type entry[S any] struct {
-	sess      S
-	payload   []byte
-	renewNext bool
-	source    Source
-	savedAt   time.Time
+	sess           S
+	payload        []byte
+	renewNext      bool
+	source         Source
+	savedAt        time.Time
+	refreshRetryAt time.Time
 }
 
 // Acquire returns a Lease holding a usable session: the cached one while it
 // stays valid for the margin, else a renewed one, else a new sign-in. When
 // Config.RefreshAt says a cached session that is still valid is due, Acquire
 // first tries to renew it and keeps the cached one if that fails (unless
-// Classify says Discard). It returns an error only when no session can be
-// obtained: SignIn failed, a new session had the wrong identity, or the lock
-// could not be taken. Storage problems never fail it; they appear in
-// Lease.Warnings.
+// Classify says Discard), if the lock is busy, or if the store cannot be
+// re-read. It returns an error only when no session can be obtained: SignIn
+// failed, a new session had the wrong identity, or the lock could not be
+// taken. Storage problems never fail it; they appear in Lease.Warnings.
 func (p *Provider[S]) Acquire(ctx context.Context) (*Lease[S], error) {
 	return p.acquire(ctx, false)
 }
@@ -330,32 +358,55 @@ func (p *Provider[S]) AcquireFresh(ctx context.Context) (*Lease[S], error) {
 
 func (p *Provider[S]) acquire(ctx context.Context, force bool) (*Lease[S], error) {
 	var warnings []error
+	// due is a valid cached session whose early refresh is due. It is the
+	// answer whenever that refresh cannot be attempted or fails softly.
+	var due *entry[S]
 	if !force {
 		// Unlocked fast path. Its warnings are dropped: the locked read below
 		// repeats the same read and reports them once.
-		// A session whose early refresh is due goes to the locked path.
 		var scratch []error
-		if e, ok := p.read(ctx, false, &scratch); ok && !e.renewNext && p.fresh(e.sess) && !p.refreshDue(e.sess) {
-			return p.lease(e.sess, e.payload, FromCache, nil), nil
+		if e, ok := p.read(ctx, false, &scratch); ok && !e.renewNext && p.fresh(e.sess) {
+			if !p.refreshDue(e) {
+				return p.lease(e.sess, e.payload, FromCache, nil), nil
+			}
+			due = &e
 		}
 	}
+	fallback := func(cause error) *Lease[S] {
+		return p.lease(due.sess, due.payload, FromCache, append(warnings, fmt.Errorf("%w: %w", ErrRenewFailed, cause)))
+	}
 
-	lock, err := p.lock(ctx, &warnings)
+	// With a valid session in hand, do not queue behind another process that
+	// is renewing or signing in: try the lock once.
+	wait := p.cfg.LockWait
+	if due != nil {
+		wait = 0
+	}
+	lock, err := p.lockFor(ctx, wait, &warnings)
 	if err != nil {
+		if due != nil {
+			return fallback(err), nil
+		}
 		return nil, err
 	}
 	defer lock.release()
 
 	if !force {
 		// Another process may have saved while this one waited.
-		e, ok := p.read(ctx, true, &warnings)
+		e, ok, readErr := p.load(ctx, true, &warnings)
+		if readErr != nil {
+			if due != nil {
+				return fallback(readErr), nil
+			}
+			warnings = append(warnings, readErr)
+		}
 		if ok && !e.renewNext && p.fresh(e.sess) {
-			if !p.refreshDue(e.sess) {
+			if !p.refreshDue(e) {
 				return p.lease(e.sess, e.payload, FromCache, warnings), nil
 			}
 			// Early refresh: renew while the session is still valid. On
 			// failure keep using it unless Classify discarded it.
-			l, outcome, renewErr := p.renew(ctx, e, false, &warnings)
+			l, outcome, renewErr := p.renew(ctx, e, renewEarly, &warnings)
 			if renewErr == nil {
 				return l, nil
 			}
@@ -364,7 +415,7 @@ func (p *Provider[S]) acquire(ctx context.Context, force bool) (*Lease[S], error
 				return p.lease(e.sess, e.payload, FromCache, warnings), nil
 			}
 		} else if ok && p.cfg.Renew != nil {
-			l, _, renewErr := p.renew(ctx, e, false, &warnings)
+			l, _, renewErr := p.renew(ctx, e, renewFallback, &warnings)
 			if renewErr == nil {
 				return l, nil
 			}
@@ -384,23 +435,28 @@ func (p *Provider[S]) acquire(ctx context.Context, force bool) (*Lease[S], error
 		return nil, fmt.Errorf("encode new session: %w", err)
 	}
 	p.save(ctx, payload, SignedIn, &warnings)
-	p.warnShortLived(sess, &warnings)
+	p.warnNew(sess, &warnings)
 	return p.lease(sess, payload, SignedIn, warnings), nil
 }
 
-// Refresh renews the stored session now, whatever its freshness, and saves the
-// result. It never signs in, so a CLI or daemon can call it as a keep-alive
-// for a session whose server-side context expires when idle.
+// Refresh renews the stored session now, whatever its freshness and any
+// RefreshRetry hold-off, and saves the result. It never signs in, so a CLI or
+// daemon can call it as a keep-alive for a session whose server-side context
+// expires when idle. Calling Finish on the returned Lease is optional unless
+// the caller uses the session and wants to report a failure.
 //
 // It returns ErrNoSession when there is no usable stored session; a corrupt
 // entry or one for another identity is deleted, as Acquire would, and the
-// returned error also wraps ErrCorruptEntry or ErrIdentityMismatch. When Renew
-// fails, the error wraps both ErrRenewFailed and Renew's error, and Classify
-// decides what happens to the stored session: Keep leaves it, Discard deletes
-// it, and RenewNext flags it so the next Acquire renews before reusing it. It
-// returns an ErrInvalidConfig error when Config.Renew is nil. Other non-fatal
-// conditions (an unavailable store or lock) appear in Lease.Warnings on
-// success and are joined to the error on failure.
+// returned error also wraps ErrCorruptEntry or ErrIdentityMismatch. When the
+// store cannot be read, the error wraps ErrBackendUnavailable instead. When
+// Renew fails, the error wraps both ErrRenewFailed and Renew's error, and
+// Classify decides what happens to the stored session: Keep leaves it, Discard
+// deletes it, and RenewNext flags it so the next Acquire renews before reusing
+// it; with RefreshAt set, Acquire also holds off early renewal for
+// RefreshRetry. The stored entry is only changed if it still holds the session
+// that failed. It returns an ErrInvalidConfig error when Config.Renew is nil.
+// Other non-fatal conditions (an unavailable store or lock) appear in
+// Lease.Warnings on success and are joined to the error on failure.
 func (p *Provider[S]) Refresh(ctx context.Context) (*Lease[S], error) {
 	if p.cfg.Renew == nil {
 		return nil, fmt.Errorf("%w: Refresh requires Renew", ErrInvalidConfig)
@@ -412,11 +468,14 @@ func (p *Provider[S]) Refresh(ctx context.Context) (*Lease[S], error) {
 	}
 	defer lock.release()
 
-	e, ok := p.read(ctx, true, &warnings)
+	e, ok, readErr := p.load(ctx, true, &warnings)
+	if readErr != nil {
+		return nil, joinErr(readErr, warnings)
+	}
 	if !ok {
 		return nil, joinErr(ErrNoSession, warnings)
 	}
-	l, _, err := p.renew(ctx, e, true, &warnings)
+	l, _, err := p.renew(ctx, e, renewExplicit, &warnings)
 	if err != nil {
 		return nil, joinErr(err, warnings)
 	}
@@ -431,12 +490,27 @@ func joinErr(err error, warnings []error) error {
 	return errors.Join(append([]error{err}, warnings...)...)
 }
 
+// renewMode says why renew runs, which decides what a failure records.
+type renewMode int
+
+const (
+	// renewFallback: the session left the margin and the caller signs in on
+	// failure, so only Discard changes the entry.
+	renewFallback renewMode = iota
+	// renewEarly: Acquire's early refresh. A soft failure starts the
+	// RefreshRetry hold-off.
+	renewEarly
+	// renewExplicit: Refresh. RenewNext flags the entry, and with RefreshAt
+	// set a soft failure starts the hold-off.
+	renewExplicit
+)
+
 // renew calls Renew on the stored entry e and saves the result, returning a
 // Renewed Lease. On failure it returns an error wrapping ErrRenewFailed and the
-// cause, applies Classify to the stored session (Discard deletes the entry;
-// RenewNext flags it when flagRenewNext is set) and returns that Outcome.
-// Storage problems are recorded in warnings. Call it under the lock.
-func (p *Provider[S]) renew(ctx context.Context, e entry[S], flagRenewNext bool, warnings *[]error) (*Lease[S], Outcome, error) {
+// cause, applies Classify to the stored session as mode allows, and returns
+// that Outcome. Storage problems are recorded in warnings. Call it under the
+// lock.
+func (p *Provider[S]) renew(ctx context.Context, e entry[S], mode renewMode, warnings *[]error) (*Lease[S], Outcome, error) {
 	renewed, renewErr := p.cfg.Renew(ctx, e.sess)
 	if renewErr == nil && !p.identityOK(renewed) {
 		renewErr = ErrIdentityMismatch
@@ -445,22 +519,75 @@ func (p *Provider[S]) renew(ctx context.Context, e entry[S], flagRenewNext bool,
 		payload, encErr := p.cfg.Codec.Encode(renewed)
 		if encErr == nil {
 			p.save(ctx, payload, Renewed, warnings)
-			p.warnShortLived(renewed, warnings)
+			p.warnNew(renewed, warnings)
 			return p.lease(renewed, payload, Renewed, *warnings), Keep, nil
 		}
 		renewErr = fmt.Errorf("encode renewed session: %w", encErr)
 	}
 	outcome := p.classify(renewErr, e.sess)
+	p.recordRenewFailure(ctx, e, outcome, mode, warnings)
+	return nil, outcome, fmt.Errorf("%w: %w", ErrRenewFailed, renewErr)
+}
+
+// recordRenewFailure updates the stored entry after Renew failed on e:
+// Discard deletes it; otherwise it may be flagged RenewNext or given a retry
+// hold-off. The entry is only touched while it still holds e's session (a
+// newer one saved meanwhile, possible without a lock, is left alone). Like
+// Finish, the write is not canceled with ctx but bounded by CleanupWait.
+func (p *Provider[S]) recordRenewFailure(ctx context.Context, e entry[S], outcome Outcome, mode renewMode, warnings *[]error) {
+	var mutate func(*envelope)
 	switch {
 	case outcome == Discard:
-		p.remove(ctx, warnings)
-	case outcome == RenewNext && flagRenewNext && !e.renewNext:
-		env := envelope{Version: envelopeVersion, RenewNext: true, Source: e.source.String(), SavedAt: e.savedAt, Session: e.payload}
-		if err := p.write(ctx, env); err != nil {
-			*warnings = append(*warnings, err)
+	case mode == renewFallback:
+		return
+	default:
+		flag := mode == renewExplicit && outcome == RenewNext
+		holdOff := p.cfg.RefreshAt != nil
+		if !flag && !holdOff {
+			return
+		}
+		retryAt := p.cfg.Clock().Add(p.cfg.RefreshRetry).UTC()
+		mutate = func(env *envelope) {
+			if flag {
+				env.RenewNext = true
+			}
+			if holdOff {
+				env.RefreshRetryAt = retryAt
+			}
 		}
 	}
-	return nil, outcome, fmt.Errorf("%w: %w", ErrRenewFailed, renewErr)
+	cctx, cancel := p.cleanupContext(ctx)
+	defer cancel()
+	if err := p.rewriteIfCurrent(cctx, e.payload, mutate); err != nil {
+		*warnings = append(*warnings, err)
+	}
+}
+
+// rewriteIfCurrent changes the stored entry only while it still holds payload:
+// a nil mutate deletes it, otherwise mutate edits the stored envelope (keeping
+// its source and save time) before it is written back. An entry that cannot be
+// read as an envelope of this version is deleted; a missing entry or a newer
+// session is left alone. Call it under the lock where locking is available.
+func (p *Provider[S]) rewriteIfCurrent(ctx context.Context, payload []byte, mutate func(*envelope)) error {
+	raw, getErr := p.cfg.Store.Get(ctx, p.cfg.Key)
+	if errors.Is(getErr, secret.ErrNotFound) {
+		return nil
+	}
+	if getErr != nil && !errors.Is(getErr, secret.ErrSealedCorrupt) {
+		return fmt.Errorf("%w: read: %w", ErrBackendUnavailable, getErr)
+	}
+	var env envelope
+	if getErr == nil && json.Unmarshal(raw, &env) == nil && subtle.ConstantTimeCompare(env.Session, payload) != 1 {
+		return nil // replaced by a newer session, or ours was never saved
+	}
+	if mutate == nil || getErr != nil || env.Version != envelopeVersion {
+		if delErr := p.cfg.Store.Delete(ctx, p.cfg.Key); delErr != nil {
+			return fmt.Errorf("%w: delete: %w", ErrBackendUnavailable, delErr)
+		}
+		return nil
+	}
+	mutate(&env)
+	return p.write(ctx, env)
 }
 
 func (p *Provider[S]) classify(err error, sess S) Outcome {
@@ -474,11 +601,16 @@ func (p *Provider[S]) classify(err error, sess S) Outcome {
 // lock and records ErrLockUnavailable, so callers proceed unserialized. A nil
 // *fileLock is safe to release.
 func (p *Provider[S]) lock(ctx context.Context, warnings *[]error) (*fileLock, error) {
+	return p.lockFor(ctx, p.cfg.LockWait, warnings)
+}
+
+// lockFor is lock with an explicit wait; zero tries once.
+func (p *Provider[S]) lockFor(ctx context.Context, wait time.Duration, warnings *[]error) (*fileLock, error) {
 	f, err := store.OpenLockSecure(p.lockPath)
 	if err != nil {
 		return nil, fmt.Errorf("open session lock: %w", err)
 	}
-	l, err := acquire(ctx, f, p.cfg.LockWait)
+	l, err := acquire(ctx, f, wait)
 	if errors.Is(err, errLockUnsupported) {
 		_ = f.Close()
 		if warnings != nil {
@@ -506,9 +638,15 @@ func (p *Provider[S]) fresh(sess S) bool {
 	return p.cfg.Clock().Add(p.cfg.Margin).Before(expires)
 }
 
-// refreshDue reports whether Config.RefreshAt asks for an early renewal of sess
-// now. The comparison is inclusive: a session due exactly now is due.
-func (p *Provider[S]) refreshDue(sess S) bool {
+// refreshDue reports whether Acquire should renew e early now: RefreshAt has
+// been reached and no retry hold-off is pending.
+func (p *Provider[S]) refreshDue(e entry[S]) bool {
+	return p.refreshReached(e.sess) && !p.cfg.Clock().Before(e.refreshRetryAt)
+}
+
+// refreshReached reports whether Config.RefreshAt asks for an early renewal of
+// sess now. The comparison is inclusive: a session due exactly now is due.
+func (p *Provider[S]) refreshReached(sess S) bool {
 	if p.cfg.RefreshAt == nil {
 		return false
 	}
@@ -516,9 +654,13 @@ func (p *Provider[S]) refreshDue(sess S) bool {
 	return ok && !p.cfg.Clock().Before(at)
 }
 
-func (p *Provider[S]) warnShortLived(sess S, warnings *[]error) {
+// warnNew records warnings about a session just obtained from Renew or SignIn.
+func (p *Provider[S]) warnNew(sess S, warnings *[]error) {
 	if !p.fresh(sess) {
 		*warnings = append(*warnings, ErrShortLived)
+	}
+	if p.refreshReached(sess) {
+		*warnings = append(*warnings, ErrRefreshStillDue)
 	}
 }
 
@@ -530,38 +672,50 @@ func (p *Provider[S]) identityOK(sess S) bool {
 // a warning and treated as absent; with discard set the entry is also deleted
 // (only done under the lock, so a half-seen write is never destroyed).
 func (p *Provider[S]) read(ctx context.Context, discard bool, warnings *[]error) (entry[S], bool) {
+	e, ok, readErr := p.load(ctx, discard, warnings)
+	if readErr != nil {
+		*warnings = append(*warnings, readErr)
+	}
+	return e, ok
+}
+
+// load is read that returns a store read failure (wrapping
+// ErrBackendUnavailable) instead of recording it as a warning.
+func (p *Provider[S]) load(ctx context.Context, discard bool, warnings *[]error) (entry[S], bool, error) {
 	var zero entry[S]
 	raw, err := p.cfg.Store.Get(ctx, p.cfg.Key)
 	switch {
 	case err == nil:
 	case errors.Is(err, secret.ErrNotFound):
-		return zero, false
+		return zero, false, nil
 	case errors.Is(err, secret.ErrSealedCorrupt):
 		p.drop(ctx, discard, warnings, ErrCorruptEntry)
-		return zero, false
+		return zero, false, nil
 	default:
-		*warnings = append(*warnings, fmt.Errorf("%w: read: %w", ErrBackendUnavailable, err))
-		return zero, false
+		return zero, false, fmt.Errorf("%w: read: %w", ErrBackendUnavailable, err)
 	}
 	var env envelope
 	if json.Unmarshal(raw, &env) != nil || env.Version != envelopeVersion {
 		p.drop(ctx, discard, warnings, ErrCorruptEntry)
-		return zero, false
+		return zero, false, nil
 	}
 	sess, err := p.cfg.Codec.Decode(env.Session)
 	if err != nil {
 		p.drop(ctx, discard, warnings, ErrCorruptEntry)
-		return zero, false
+		return zero, false, nil
 	}
 	if !p.identityOK(sess) {
 		p.drop(ctx, discard, warnings, ErrIdentityMismatch)
-		return zero, false
+		return zero, false, nil
 	}
 	src := SignedIn
 	if env.Source == Renewed.String() {
 		src = Renewed
 	}
-	return entry[S]{sess: sess, payload: env.Session, renewNext: env.RenewNext, source: src, savedAt: env.SavedAt}, true
+	return entry[S]{
+		sess: sess, payload: env.Session, renewNext: env.RenewNext, source: src,
+		savedAt: env.SavedAt, refreshRetryAt: env.RefreshRetryAt,
+	}, true, nil
 }
 
 func (p *Provider[S]) drop(ctx context.Context, discard bool, warnings *[]error, reason error) {
@@ -630,7 +784,9 @@ type Status struct {
 	// RefreshDue is also set, Acquire first tries an early renewal.
 	Fresh     bool
 	RenewNext bool
-	// RefreshDue reports that Config.RefreshAt asks for an early renewal now.
+	// RefreshDue reports that Acquire would try an early renewal now: the
+	// session is Fresh, Config.RefreshAt has been reached and no RefreshRetry
+	// hold-off is pending. It is never set without Fresh.
 	RefreshDue bool
 	// Warnings lists unreadable-entry conditions, as Lease.Warnings does.
 	Warnings []error
@@ -653,7 +809,7 @@ func (p *Provider[S]) Status(ctx context.Context) Status {
 		st.Expires, st.HasExpiry = p.cfg.Expiry(e.sess)
 	}
 	st.Fresh = !e.renewNext && p.fresh(e.sess)
-	st.RefreshDue = p.refreshDue(e.sess)
+	st.RefreshDue = st.Fresh && p.refreshDue(e)
 	return st
 }
 
@@ -769,25 +925,11 @@ func (st *leaseState[S]) apply(ctx context.Context, outcome Outcome, warnings *[
 		return err
 	}
 	defer lock.release()
-	raw, getErr := st.p.cfg.Store.Get(ctx, st.p.cfg.Key)
-	if errors.Is(getErr, secret.ErrNotFound) {
-		return nil
+	var mutate func(*envelope)
+	if outcome == RenewNext {
+		mutate = func(env *envelope) { env.RenewNext = true }
 	}
-	if getErr != nil && !errors.Is(getErr, secret.ErrSealedCorrupt) {
-		return fmt.Errorf("%w: read: %w", ErrBackendUnavailable, getErr)
-	}
-	var env envelope
-	if getErr == nil && json.Unmarshal(raw, &env) == nil && subtle.ConstantTimeCompare(env.Session, st.payload) != 1 {
-		return nil // replaced by a newer session, or ours was never saved
-	}
-	if outcome == Discard || getErr != nil || env.Version != envelopeVersion {
-		if delErr := st.p.cfg.Store.Delete(ctx, st.p.cfg.Key); delErr != nil {
-			return fmt.Errorf("%w: delete: %w", ErrBackendUnavailable, delErr)
-		}
-		return nil
-	}
-	env.RenewNext = true
-	return st.p.write(ctx, env)
+	return st.p.rewriteIfCurrent(ctx, st.payload, mutate)
 }
 
 // String implements fmt.Stringer without exposing the session.

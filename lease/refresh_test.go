@@ -23,20 +23,41 @@ func refreshAfterIdle(s session) (time.Time, bool) {
 
 func withRefreshAt(c *lease.Config[session]) { c.RefreshAt = refreshAfterIdle }
 
-// storedSource returns the source recorded in the stored envelope.
-func storedSource(t *testing.T, st secret.Store) string {
+// storedEnv is the provider state of the stored envelope.
+type storedEnv struct {
+	Source         string    `json:"source"`
+	SavedAt        time.Time `json:"saved_at"`
+	RenewNext      bool      `json:"renew_next"`
+	RefreshRetryAt time.Time `json:"refresh_retry_at"`
+}
+
+func readEnv(t *testing.T, st secret.Store) storedEnv {
 	t.Helper()
 	raw, err := st.Get(t.Context(), testKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var env struct {
-		Source string `json:"source"`
-	}
+	var env storedEnv
 	if err := json.Unmarshal(raw, &env); err != nil {
 		t.Fatal(err)
 	}
-	return env.Source
+	return env
+}
+
+func storedSource(t *testing.T, st secret.Store) string { t.Helper(); return readEnv(t, st).Source }
+
+// seedEnv stores s in an envelope with the given extra provider fields.
+func seedEnv(t *testing.T, st secret.Store, s session, extra map[string]any) {
+	t.Helper()
+	payload, _ := json.Marshal(s)
+	env := map[string]any{"v": 1, "session": payload}
+	for k, v := range extra {
+		env[k] = v
+	}
+	raw, _ := json.Marshal(env)
+	if err := st.Put(t.Context(), testKey, raw); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestAcquireEarlyRefresh(t *testing.T) {
@@ -52,6 +73,7 @@ func TestAcquireEarlyRefresh(t *testing.T) {
 		wantWarnings  []error
 		wantStored    string // token left in the store
 		wantRenewNext bool
+		wantHoldOff   bool // a failed early renewal holds off the next one
 	}{
 		{
 			name: "due and renew succeeds", expiresIn: 30 * time.Minute,
@@ -64,17 +86,17 @@ func TestAcquireEarlyRefresh(t *testing.T) {
 		{
 			name: "due and renew fails keep returns cached", expiresIn: 30 * time.Minute, renewErr: errNetwork,
 			wantSource: lease.FromCache, wantToken: "cached", wantRenews: 1,
-			wantWarnings: []error{lease.ErrRenewFailed, errNetwork}, wantStored: "cached",
+			wantWarnings: []error{lease.ErrRenewFailed, errNetwork}, wantStored: "cached", wantHoldOff: true,
 		},
 		{
 			name: "due and renew fails renew-next returns cached", expiresIn: 30 * time.Minute, renewErr: errRenewNow,
 			wantSource: lease.FromCache, wantToken: "cached", wantRenews: 1,
-			wantWarnings: []error{lease.ErrRenewFailed, errRenewNow}, wantStored: "cached",
+			wantWarnings: []error{lease.ErrRenewFailed, errRenewNow}, wantStored: "cached", wantHoldOff: true,
 		},
 		{
 			name: "due and renew returns another identity returns cached", expiresIn: 30 * time.Minute, renewUser: "mallory",
 			wantSource: lease.FromCache, wantToken: "cached", wantRenews: 1,
-			wantWarnings: []error{lease.ErrRenewFailed, lease.ErrIdentityMismatch}, wantStored: "cached",
+			wantWarnings: []error{lease.ErrRenewFailed, lease.ErrIdentityMismatch}, wantStored: "cached", wantHoldOff: true,
 		},
 		{
 			name: "due and renew fails discard signs in", expiresIn: 30 * time.Minute, renewErr: errRejected,
@@ -133,14 +155,22 @@ func TestAcquireEarlyRefresh(t *testing.T) {
 			if got := h.provider.Status(t.Context()).RenewNext; got != tc.wantRenewNext {
 				t.Fatalf("stored RenewNext = %v, want %v", got, tc.wantRenewNext)
 			}
+			wantRetry := time.Time{}
+			if tc.wantHoldOff {
+				wantRetry = t0.Add(lease.DefaultRefreshRetry)
+			}
+			if got := readEnv(t, st).RefreshRetryAt; !got.Equal(wantRetry) {
+				t.Fatalf("stored refresh_retry_at = %v, want %v", got, wantRetry)
+			}
 		})
 	}
 }
 
-// The unlocked fast path must not hand out a session whose refresh is due: with
-// the lock held elsewhere, a due session waits for the lock (and times out
-// here), while a session that is not due is served from the cache at once.
-func TestFastPathDoesNotBypassDueRefresh(t *testing.T) {
+// The unlocked fast path must not hand out a session whose refresh is due, but
+// a due session that is still valid must not wait behind another process that
+// holds the lock (such as a slow keep-alive Refresh): Acquire tries the lock
+// once and, when it is busy, returns the cached session with a warning.
+func TestDueRefreshDoesNotWaitForBusyLock(t *testing.T) {
 	shared := filepath.Join(t.TempDir(), "locks")
 	started, release := make(chan struct{}), make(chan struct{})
 	holder := newHarness(t, newMem(), func(c *lease.Config[session]) {
@@ -162,31 +192,65 @@ func TestFastPathDoesNotBypassDueRefresh(t *testing.T) {
 	}()
 
 	cases := []struct {
-		name      string
-		expiresIn time.Duration
-		wantErr   error
+		name         string
+		expiresIn    time.Duration
+		wantWarnings []error
 	}{
-		{"due waits for the lock", 30 * time.Minute, lease.ErrLockTimeout},
+		{"due tries the lock once and keeps the cache", 30 * time.Minute, []error{lease.ErrRenewFailed, lease.ErrLockTimeout}},
 		{"not due uses the fast path", 55 * time.Minute, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			waiter := newHarness(t, newMem(), withRefreshAt, func(c *lease.Config[session]) {
 				c.LockDir = shared
-				c.LockWait = 100 * time.Millisecond
+				c.LockWait = 5 * time.Second
 			})
 			waiter.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(tc.expiresIn)})
+			start := time.Now()
 			l, err := waiter.provider.Acquire(t.Context())
-			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
-				t.Fatalf("Acquire() = %v, want %v", err, tc.wantErr)
+			if err != nil {
+				t.Fatalf("Acquire() = %v", err)
 			}
-			if err == nil && l.Source() != lease.FromCache {
-				t.Fatalf("source = %v, want cache", l.Source())
+			if elapsed := time.Since(start); elapsed > time.Second {
+				t.Fatalf("Acquire waited %v for a busy lock", elapsed)
+			}
+			if l.Source() != lease.FromCache || l.Session().Token != "cached" {
+				t.Fatalf("got %v/%q, want cache/cached", l.Source(), l.Session().Token)
+			}
+			for _, w := range tc.wantWarnings {
+				if !hasWarning(l, w) {
+					t.Errorf("missing warning %v in %v", w, l.Warnings())
+				}
+			}
+			if len(tc.wantWarnings) == 0 && len(l.Warnings()) != 0 {
+				t.Errorf("unexpected warnings %v", l.Warnings())
 			}
 			if waiter.renews.Load() != 0 || waiter.signIns.Load() != 0 {
 				t.Fatalf("renews=%d signIns=%d, want 0/0", waiter.renews.Load(), waiter.signIns.Load())
 			}
 		})
+	}
+}
+
+// A store that fails the locked re-read must not make Acquire sign in when
+// the fast path already holds a valid session whose refresh is due.
+func TestDueRefreshSurvivesLockedReadFailure(t *testing.T) {
+	st := newMem()
+	h := newHarness(t, st, withRefreshAt)
+	h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(30 * time.Minute)})
+	st.getErrAt = map[int]error{2: errors.New("keychain locked")} // 1: fast path, 2: locked re-read
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil {
+		t.Fatalf("Acquire() = %v", err)
+	}
+	if l.Source() != lease.FromCache || l.Session().Token != "cached" {
+		t.Fatalf("got %v/%q, want cache/cached", l.Source(), l.Session().Token)
+	}
+	if !hasWarning(l, lease.ErrRenewFailed) || !hasWarning(l, lease.ErrBackendUnavailable) {
+		t.Fatalf("warnings = %v, want ErrRenewFailed and ErrBackendUnavailable", l.Warnings())
+	}
+	if h.renews.Load() != 0 || h.signIns.Load() != 0 {
+		t.Fatalf("renews=%d signIns=%d, want 0/0", h.renews.Load(), h.signIns.Load())
 	}
 }
 
@@ -199,7 +263,7 @@ func TestStatusReportsRefreshDue(t *testing.T) {
 	}{
 		{"due and still fresh", 30 * time.Minute, true, true},
 		{"not due", 55 * time.Minute, false, true},
-		{"due and inside the margin", 30 * time.Second, true, false},
+		{"due but inside the margin is not reported", 30 * time.Second, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -219,17 +283,34 @@ func TestStatusReportsRefreshDue(t *testing.T) {
 	if plain.provider.Status(t.Context()).RefreshDue {
 		t.Fatal("RefreshDue without RefreshAt")
 	}
+	held := newHarness(t, newMem(), withRefreshAt)
+	seedEnv(t, held.st, session{User: "alice", Token: "cached", Expires: t0.Add(30 * time.Minute)},
+		map[string]any{"refresh_retry_at": t0.Add(time.Second)})
+	if got := held.provider.Status(t.Context()); !got.Fresh || got.RefreshDue {
+		t.Fatalf("Status() during hold-off = %+v, want Fresh and not RefreshDue", got)
+	}
 }
 
-func TestNewRejectsRefreshAtWithoutRenew(t *testing.T) {
-	_, err := lease.New(lease.Config[session]{
-		Store: newMem(), Key: testKey, LockDir: t.TempDir(),
-		Codec:     lease.JSONCodec[session]{},
-		SignIn:    func(context.Context) (session, error) { return session{}, nil },
-		RefreshAt: refreshAfterIdle,
-	})
-	if !errors.Is(err, lease.ErrInvalidConfig) {
-		t.Fatalf("New() = %v, want ErrInvalidConfig", err)
+func TestNewValidatesRefreshConfig(t *testing.T) {
+	cases := map[string]func(*lease.Config[session]){
+		"refresh at without renew": func(c *lease.Config[session]) { c.RefreshAt = refreshAfterIdle },
+		"negative refresh retry": func(c *lease.Config[session]) {
+			c.Renew = func(_ context.Context, s session) (session, error) { return s, nil }
+			c.RefreshRetry = -time.Second
+		},
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			cfg := lease.Config[session]{
+				Store: newMem(), Key: testKey, LockDir: t.TempDir(),
+				Codec:  lease.JSONCodec[session]{},
+				SignIn: func(context.Context) (session, error) { return session{}, nil },
+			}
+			mutate(&cfg)
+			if _, err := lease.New(cfg); !errors.Is(err, lease.ErrInvalidConfig) {
+				t.Fatalf("New() = %v, want ErrInvalidConfig", err)
+			}
+		})
 	}
 }
 
@@ -451,9 +532,17 @@ func TestConcurrentEarlyRefreshRenewsOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, p := range ps {
 		wg.Go(func() {
+			// A caller that finds the lock busy keeps the still-valid
+			// cached session instead of waiting.
 			l, err := p.Acquire(t.Context())
-			if err != nil || l.Session().Token != "renewed" {
+			if err != nil {
 				t.Errorf("Acquire() = %v", err)
+				return
+			}
+			tok := l.Session().Token
+			keptCache := tok == "cached" && hasWarning(l, lease.ErrLockTimeout)
+			if tok != "renewed" && !keptCache {
+				t.Errorf("Acquire() token=%q warnings=%v", tok, l.Warnings())
 			}
 		})
 	}
@@ -481,5 +570,205 @@ func TestConcurrentRefreshIsSerialized(t *testing.T) {
 	}
 	if r.maxInFlight != 1 {
 		t.Fatalf("up to %d renewals overlapped, want 1", r.maxInFlight)
+	}
+}
+
+// A failed early renewal holds off the next one for RefreshRetry, so an outage
+// does not make every Acquire wait on Renew. A success clears the hold-off.
+func TestEarlyRefreshBackoff(t *testing.T) {
+	cases := []struct {
+		name  string
+		retry time.Duration // Config.RefreshRetry
+		want  time.Duration // effective hold-off
+	}{
+		{"default", 0, lease.DefaultRefreshRetry},
+		{"configured", 5 * time.Minute, 5 * time.Minute},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newMem()
+			h := newHarness(t, st, withRefreshAt, func(c *lease.Config[session]) { c.RefreshRetry = tc.retry })
+			h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(30 * time.Minute)})
+			h.renewErr = errNetwork
+			acquire := func(wantRenews int32, wantSource lease.Source) *lease.Lease[session] {
+				t.Helper()
+				l, err := h.provider.Acquire(t.Context())
+				if err != nil {
+					t.Fatalf("Acquire() = %v", err)
+				}
+				if l.Source() != wantSource || h.renews.Load() != wantRenews || h.signIns.Load() != 0 {
+					t.Fatalf("at +%v: source=%v renews=%d signIns=%d, want %v/%d/0",
+						h.now.Sub(t0), l.Source(), h.renews.Load(), h.signIns.Load(), wantSource, wantRenews)
+				}
+				return l
+			}
+
+			acquire(1, lease.FromCache) // fails, starts the hold-off
+			if l := acquire(1, lease.FromCache); len(l.Warnings()) != 0 {
+				t.Fatalf("held-off Acquire warned: %v", l.Warnings())
+			}
+			h.now = t0.Add(tc.want - time.Nanosecond)
+			acquire(1, lease.FromCache)
+			h.now = t0.Add(tc.want)
+			acquire(2, lease.FromCache) // due again; fails again
+			if got, want := readEnv(t, st).RefreshRetryAt, h.now.Add(tc.want); !got.Equal(want) {
+				t.Fatalf("hold-off not extended: %v, want %v", got, want)
+			}
+			h.renewErr = nil
+			h.now = h.now.Add(tc.want)
+			acquire(3, lease.Renewed)
+			if got := readEnv(t, st).RefreshRetryAt; !got.IsZero() {
+				t.Fatalf("success left refresh_retry_at = %v", got)
+			}
+		})
+	}
+}
+
+// Refresh is the deliberate keep-alive: it renews during a hold-off and its
+// success clears it. A soft Refresh failure also starts the hold-off.
+func TestRefreshAndBackoff(t *testing.T) {
+	st := newMem()
+	h := newHarness(t, st, withRefreshAt)
+	h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(55 * time.Minute)})
+	h.renewErr = errNetwork
+	if _, err := h.provider.Refresh(t.Context()); !errors.Is(err, errNetwork) {
+		t.Fatalf("Refresh() = %v", err)
+	}
+	if got := readEnv(t, st).RefreshRetryAt; !got.Equal(t0.Add(lease.DefaultRefreshRetry)) {
+		t.Fatalf("failed Refresh left refresh_retry_at = %v", got)
+	}
+	h.renewErr = nil
+	l, err := h.provider.Refresh(t.Context())
+	if err != nil || l.Source() != lease.Renewed || h.renews.Load() != 2 {
+		t.Fatalf("Refresh() during hold-off: err=%v renews=%d", err, h.renews.Load())
+	}
+	if got := readEnv(t, st).RefreshRetryAt; !got.IsZero() {
+		t.Fatalf("successful Refresh left refresh_retry_at = %v", got)
+	}
+}
+
+// Without RefreshAt there is no hold-off to record.
+func TestRefreshWithoutRefreshAtRecordsNoHoldOff(t *testing.T) {
+	st := newMem()
+	h := newHarness(t, st)
+	h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(time.Hour)})
+	h.renewErr = errNetwork
+	if _, err := h.provider.Refresh(t.Context()); !errors.Is(err, errNetwork) {
+		t.Fatalf("Refresh() = %v", err)
+	}
+	if got := readEnv(t, st).RefreshRetryAt; !got.IsZero() {
+		t.Fatalf("refresh_retry_at = %v, want none", got)
+	}
+}
+
+// An unreadable store is reported as such, not as a missing session.
+func TestRefreshReportsUnavailableStore(t *testing.T) {
+	st := newMem()
+	h := newHarness(t, st)
+	h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(time.Hour)})
+	st.failGet = errors.New("keychain locked")
+	_, err := h.provider.Refresh(t.Context())
+	if !errors.Is(err, lease.ErrBackendUnavailable) || errors.Is(err, lease.ErrNoSession) {
+		t.Fatalf("Refresh() = %v, want ErrBackendUnavailable and not ErrNoSession", err)
+	}
+	if h.renews.Load() != 0 {
+		t.Fatal("Refresh renewed without reading the entry")
+	}
+}
+
+// Non-fatal conditions met on the way are joined to Refresh's renew error.
+func TestRefreshFailureCarriesWarnings(t *testing.T) {
+	st := newMem()
+	h := newHarness(t, st)
+	h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(time.Hour)})
+	h.renewErr = errRejected
+	st.failDelete = errors.New("disk full")
+	_, err := h.provider.Refresh(t.Context())
+	for _, want := range []error{lease.ErrRenewFailed, errRejected, lease.ErrBackendUnavailable} {
+		if !errors.Is(err, want) {
+			t.Errorf("Refresh() = %v, want it to wrap %v", err, want)
+		}
+	}
+}
+
+// Flagging RenewNext keeps the entry's source and save time.
+func TestRefreshRenewNextKeepsProvenance(t *testing.T) {
+	st := newMem()
+	h := newHarness(t, st)
+	savedAt := t0.Add(-10 * time.Minute)
+	seedEnv(t, st, session{User: "alice", Token: "cached", Expires: t0.Add(time.Hour)},
+		map[string]any{"source": "renewed", "saved_at": savedAt})
+	h.renewErr = errRenewNow
+	if _, err := h.provider.Refresh(t.Context()); !errors.Is(err, errRenewNow) {
+		t.Fatalf("Refresh() = %v", err)
+	}
+	got := h.provider.Status(t.Context())
+	if !got.RenewNext || got.Source != lease.Renewed || !got.SavedAt.Equal(savedAt) {
+		t.Fatalf("Status() = %+v, want RenewNext, source renewed, saved at %v", got, savedAt)
+	}
+}
+
+// A session saved by someone else while Renew ran (possible when locking is
+// unavailable) is never deleted, flagged or held off by the failure.
+func TestRenewFailureLeavesNewerSessionAlone(t *testing.T) {
+	cases := []struct {
+		name    string
+		err     error
+		refresh bool // Refresh, else Acquire's early refresh
+	}{
+		{"refresh discard", errRejected, true},
+		{"refresh renew-next", errRenewNow, true},
+		{"refresh keep", errNetwork, true},
+		{"early refresh keep", errNetwork, false},
+		{"early refresh renew-next", errRenewNow, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newMem()
+			newer := session{User: "alice", Token: "newer", Expires: t0.Add(2 * time.Hour)}
+			h := newHarness(t, st, withRefreshAt, func(c *lease.Config[session]) {
+				c.Renew = func(context.Context, session) (session, error) {
+					seedEnv(t, st, newer, nil)
+					return session{}, tc.err
+				}
+			})
+			h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(30 * time.Minute)})
+			var err error
+			if tc.refresh {
+				_, err = h.provider.Refresh(t.Context())
+			} else {
+				_, err = h.provider.Acquire(t.Context())
+			}
+			if tc.refresh != (err != nil) {
+				t.Fatalf("call error = %v", err)
+			}
+			if s, ok := h.stored(t); !ok || s != newer {
+				t.Fatalf("stored = %+v, %v; want the newer session", s, ok)
+			}
+			if env := readEnv(t, st); env.RenewNext || !env.RefreshRetryAt.IsZero() {
+				t.Fatalf("newer entry was changed: %+v", env)
+			}
+		})
+	}
+}
+
+// A RefreshAt that Renew does not advance would renew on every Acquire; the
+// new session carries a warning saying so.
+func TestRenewedSessionStillDueWarns(t *testing.T) {
+	alwaysDue := func(c *lease.Config[session]) {
+		c.RefreshAt = func(session) (time.Time, bool) { return t0.Add(-time.Hour), true }
+	}
+	h := newHarness(t, newMem(), alwaysDue)
+	h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(30 * time.Minute)})
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil || l.Source() != lease.Renewed {
+		t.Fatalf("Acquire() source=%v err=%v", l.Source(), err)
+	}
+	if !hasWarning(l, lease.ErrRefreshStillDue) {
+		t.Fatalf("warnings = %v, want ErrRefreshStillDue", l.Warnings())
+	}
+	r, err := h.provider.Refresh(t.Context())
+	if err != nil || !hasWarning(r, lease.ErrRefreshStillDue) {
+		t.Fatalf("Refresh() err=%v warnings=%v", err, r.Warnings())
 	}
 }

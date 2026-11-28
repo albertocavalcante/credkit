@@ -128,7 +128,7 @@ Commands a CLI usually needs:
 | `auth status` | `p.Status(ctx)`: presence, source, expiry, identity, freshness; never signs in, renews or exposes the session |
 | `auth login` (force) | `p.AcquireFresh(ctx)`: ignores the cache and renewal, signs in, replaces the entry |
 | `auth logout` | `p.Forget(ctx)`: deletes the entry under the lock; idempotent. `p.ForgetWithWarnings(ctx)` also reports `ErrLockUnavailable` |
-| `auth refresh` / keep-alive | `p.Refresh(ctx)`: renews the stored session now and saves it; never signs in. `ErrNoSession` when nothing usable is stored |
+| `auth refresh` / keep-alive | `p.Refresh(ctx)`: renews the stored session now and saves it; never signs in. `ErrNoSession` when nothing usable is stored, `ErrBackendUnavailable` when the store cannot be read |
 
 Some services drop a session on the server after a period of inactivity, long
 before its stated expiry, so by the time it leaves the margin renewal is too
@@ -141,13 +141,31 @@ cfg.RefreshAt = func(s Session) (time.Time, bool) {
 }
 ```
 
-Once the refresh time is reached, `Acquire` tries `Renew` once under the lock.
-On success it saves and returns the renewed session. On failure it adds an
-`ErrRenewFailed` warning and returns the still-valid cached session, unless
-`Classify` says `Discard`, in which case it signs in. `Status` reports
-`RefreshDue`. `Refresh` returns an error wrapping `ErrRenewFailed` and the
-`Renew` error when renewal fails, and applies `Classify` to the stored session:
-`Keep` leaves it, `Discard` deletes it and `RenewNext` flags it.
+"Refresh" here means renewal: both features call `Renew` and report failures
+with `ErrRenewFailed`.
+
+- Once the refresh time is reached, `Acquire` tries `Renew` once under the
+  lock. On success it saves and returns the renewed session. On failure it adds
+  an `ErrRenewFailed` warning and returns the still-valid cached session, unless
+  `Classify` says `Discard`, in which case it signs in.
+- After a failed early renewal, `Acquire` waits `RefreshRetry` (default one
+  minute) before trying again, so an outage does not make every call wait on
+  `Renew`. A successful renewal clears the hold-off.
+- A due session never waits for the lock: if another process holds it (for
+  example a slow `Refresh`) or the store cannot be re-read, `Acquire` returns
+  the cached session with an `ErrRenewFailed` warning wrapping the cause.
+- `Status.RefreshDue` reports that `Acquire` would renew early now (only when
+  `Fresh` and outside a hold-off). A new session that is already due adds an
+  `ErrRefreshStillDue` warning: derive the refresh time from data `Renew`
+  updates.
+- `Refresh` ignores the hold-off. On failure it returns an error wrapping
+  `ErrRenewFailed` and the `Renew` error, and applies `Classify` to the stored
+  session: `Keep` leaves it, `Discard` deletes it and `RenewNext` flags it. It
+  returns `ErrNoSession` when nothing usable is stored, and an
+  `ErrBackendUnavailable` error when the store cannot be read. Calling `Finish`
+  on its lease is optional unless you use the session and report a failure.
+- A failed renewal only changes the stored entry while it still holds the
+  session that failed, so a newer session saved meanwhile is left alone.
 
 `Classify` also sees errors from `Renew`, with the cached session. `Finish` keeps
 working when the context is cancelled (Ctrl-C does not lose a `Discard`), bounded
