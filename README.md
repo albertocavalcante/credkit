@@ -136,9 +136,13 @@ late. Set `RefreshAt` (it requires `Renew`) to renew such a session early while
 it is still valid, and call `Refresh` periodically as a keep-alive:
 
 ```go
+// The server ends the session after 30 idle minutes; renew after 10.
 cfg.RefreshAt = func(s Session) (time.Time, bool) {
     return s.LastActivity.Add(10 * time.Minute), !s.LastActivity.IsZero()
 }
+// Keep RefreshRetry well below the 20 minutes left (30 - 10), or one
+// transient failure can hold off renewal until the session is lost.
+cfg.RefreshRetry = time.Minute // the default
 ```
 
 "Refresh" here means renewal: both features call `Renew` and report failures
@@ -150,12 +154,16 @@ with `ErrRenewFailed`.
   `Classify` says `Discard`, in which case it signs in.
 - After a failed early renewal, `Acquire` waits `RefreshRetry` (default one
   minute) before trying again, so an outage does not make every call wait on
-  `Renew`. A successful renewal clears the hold-off.
+  `Renew`. A successful renewal clears the hold-off. A renewal cut short by the
+  caller's own context (Ctrl-C) records no hold-off, and a stored hold-off
+  further away than `RefreshRetry` (the clock stepped back) is ignored.
 - A due session never waits for the lock: if another process holds it (for
-  example a slow `Refresh`) or the store cannot be re-read, `Acquire` returns
-  the cached session with an `ErrRenewFailed` warning wrapping the cause.
+  example a slow `Refresh`), the lock cannot be opened, or the store cannot be
+  re-read, `Acquire` returns the cached session with an `ErrRefreshSkipped`
+  warning wrapping the cause. `Renew` was not called.
 - `Status.RefreshDue` reports that `Acquire` would renew early now (only when
-  `Fresh` and outside a hold-off). A new session that is already due adds an
+  `Fresh` and outside a hold-off); `Status.RefreshRetryAt` is when a pending
+  hold-off ends. A new session that is already due adds an
   `ErrRefreshStillDue` warning: derive the refresh time from data `Renew`
   updates.
 - `Refresh` ignores the hold-off. On failure it returns an error wrapping

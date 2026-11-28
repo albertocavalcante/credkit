@@ -82,6 +82,11 @@ var (
 	// obtained from Renew or SignIn is already due for an early renewal, so
 	// RefreshAt is probably not derived from data that Renew updates.
 	ErrRefreshStillDue = errors.New("new session is already due for refresh")
+	// ErrRefreshSkipped is a warning: an early renewal was due but Acquire did
+	// not call Renew, because the lock was busy or could not be opened, or the
+	// store could not be re-read under it. It wraps that cause, and Acquire
+	// returned the still-valid cached session.
+	ErrRefreshSkipped = errors.New("early session refresh skipped")
 	// ErrLockUnavailable is a warning: advisory locking is unsupported here, so
 	// the call ran without cross-process exclusion.
 	ErrLockUnavailable = errors.New("session lock unavailable")
@@ -216,16 +221,24 @@ type Config[S any] struct {
 	// refreshAt, Acquire tries Renew once under the lock. If Renew fails and
 	// Classify does not say Discard, Acquire returns the still-valid cached
 	// session (with an ErrRenewFailed warning) instead of signing in, and does
-	// not try again for RefreshRetry. If another process holds the lock or the
-	// store cannot be re-read, Acquire also returns the cached session with an
-	// ErrRenewFailed warning rather than waiting. Derive refreshAt from data
+	// not try again for RefreshRetry. If the lock is held by another process or
+	// cannot be opened, or the store cannot be re-read, Acquire does not wait
+	// or fail: it returns the cached session with an ErrRefreshSkipped warning
+	// wrapping the cause. Derive refreshAt from data
 	// that Renew updates, or every Acquire renews (Acquire warns with
 	// ErrRefreshStillDue). Optional; requires Renew. Nil never renews early.
 	RefreshAt func(S) (refreshAt time.Time, ok bool)
 	// RefreshRetry is how long Acquire holds off early renewal after one
 	// failed, so a service outage does not make every call wait on Renew.
-	// Refresh ignores it, and a successful renewal clears it. Zero means
-	// DefaultRefreshRetry; it must not be negative.
+	// Refresh ignores it, and a successful renewal clears it. A failure caused
+	// by the caller's own context ending (Ctrl-C) records no hold-off. A stored
+	// hold-off further away than RefreshRetry (the clock stepped back) counts
+	// as expired. Zero means DefaultRefreshRetry; it must not be negative.
+	//
+	// Keep it well below the server's idle timeout minus the lead RefreshAt
+	// gives: with a 30 minute idle timeout and RefreshAt 10 minutes after the
+	// last activity, renewal has 20 minutes left, so a RefreshRetry close to
+	// that lets one transient failure lose the session.
 	RefreshRetry time.Duration
 	// SignIn obtains a fresh session. Required.
 	SignIn func(context.Context) (S, error)
@@ -372,12 +385,14 @@ func (p *Provider[S]) acquire(ctx context.Context, force bool) (*Lease[S], error
 			due = &e
 		}
 	}
-	fallback := func(cause error) *Lease[S] {
-		return p.lease(due.sess, due.payload, FromCache, append(warnings, fmt.Errorf("%w: %w", ErrRenewFailed, cause)))
+	// skipped serves the due session when Renew cannot be attempted.
+	skipped := func(cause error) *Lease[S] {
+		return p.lease(due.sess, due.payload, FromCache, append(warnings, fmt.Errorf("%w: %w", ErrRefreshSkipped, cause)))
 	}
 
 	// With a valid session in hand, do not queue behind another process that
-	// is renewing or signing in: try the lock once.
+	// is renewing or signing in: try the lock once. Any lock error, not only a
+	// busy lock, serves the cached session.
 	wait := p.cfg.LockWait
 	if due != nil {
 		wait = 0
@@ -385,7 +400,7 @@ func (p *Provider[S]) acquire(ctx context.Context, force bool) (*Lease[S], error
 	lock, err := p.lockFor(ctx, wait, &warnings)
 	if err != nil {
 		if due != nil {
-			return fallback(err), nil
+			return skipped(err), nil
 		}
 		return nil, err
 	}
@@ -396,7 +411,7 @@ func (p *Provider[S]) acquire(ctx context.Context, force bool) (*Lease[S], error
 		e, ok, readErr := p.load(ctx, true, &warnings)
 		if readErr != nil {
 			if due != nil {
-				return fallback(readErr), nil
+				return skipped(readErr), nil
 			}
 			warnings = append(warnings, readErr)
 		}
@@ -542,7 +557,9 @@ func (p *Provider[S]) recordRenewFailure(ctx context.Context, e entry[S], outcom
 		return
 	default:
 		flag := mode == renewExplicit && outcome == RenewNext
-		holdOff := p.cfg.RefreshAt != nil
+		// A renewal cut short by the caller's own context (Ctrl-C) says
+		// nothing about the service, so it must not hold off other calls.
+		holdOff := p.cfg.RefreshAt != nil && ctx.Err() == nil
 		if !flag && !holdOff {
 			return
 		}
@@ -641,7 +658,18 @@ func (p *Provider[S]) fresh(sess S) bool {
 // refreshDue reports whether Acquire should renew e early now: RefreshAt has
 // been reached and no retry hold-off is pending.
 func (p *Provider[S]) refreshDue(e entry[S]) bool {
-	return p.refreshReached(e.sess) && !p.cfg.Clock().Before(e.refreshRetryAt)
+	_, held := p.holdOff(e)
+	return p.refreshReached(e.sess) && !held
+}
+
+// holdOff returns e's pending retry hold-off. One further away than
+// RefreshRetry can only come from a clock that stepped back, and is ignored.
+func (p *Provider[S]) holdOff(e entry[S]) (time.Time, bool) {
+	now := p.cfg.Clock()
+	if !now.Before(e.refreshRetryAt) || e.refreshRetryAt.After(now.Add(p.cfg.RefreshRetry)) {
+		return time.Time{}, false
+	}
+	return e.refreshRetryAt, true
 }
 
 // refreshReached reports whether Config.RefreshAt asks for an early renewal of
@@ -788,6 +816,9 @@ type Status struct {
 	// session is Fresh, Config.RefreshAt has been reached and no RefreshRetry
 	// hold-off is pending. It is never set without Fresh.
 	RefreshDue bool
+	// RefreshRetryAt is when a pending RefreshRetry hold-off ends; zero when
+	// none is pending.
+	RefreshRetryAt time.Time
 	// Warnings lists unreadable-entry conditions, as Lease.Warnings does.
 	Warnings []error
 }
@@ -810,6 +841,7 @@ func (p *Provider[S]) Status(ctx context.Context) Status {
 	}
 	st.Fresh = !e.renewNext && p.fresh(e.sess)
 	st.RefreshDue = st.Fresh && p.refreshDue(e)
+	st.RefreshRetryAt, _ = p.holdOff(e)
 	return st
 }
 

@@ -196,7 +196,7 @@ func TestDueRefreshDoesNotWaitForBusyLock(t *testing.T) {
 		expiresIn    time.Duration
 		wantWarnings []error
 	}{
-		{"due tries the lock once and keeps the cache", 30 * time.Minute, []error{lease.ErrRenewFailed, lease.ErrLockTimeout}},
+		{"due tries the lock once and keeps the cache", 30 * time.Minute, []error{lease.ErrRefreshSkipped, lease.ErrLockTimeout}},
 		{"not due uses the fast path", 55 * time.Minute, nil},
 	}
 	for _, tc := range cases {
@@ -225,6 +225,9 @@ func TestDueRefreshDoesNotWaitForBusyLock(t *testing.T) {
 			if len(tc.wantWarnings) == 0 && len(l.Warnings()) != 0 {
 				t.Errorf("unexpected warnings %v", l.Warnings())
 			}
+			if hasWarning(l, lease.ErrRenewFailed) {
+				t.Errorf("Renew was never called, yet warnings say it failed: %v", l.Warnings())
+			}
 			if waiter.renews.Load() != 0 || waiter.signIns.Load() != 0 {
 				t.Fatalf("renews=%d signIns=%d, want 0/0", waiter.renews.Load(), waiter.signIns.Load())
 			}
@@ -246,8 +249,8 @@ func TestDueRefreshSurvivesLockedReadFailure(t *testing.T) {
 	if l.Source() != lease.FromCache || l.Session().Token != "cached" {
 		t.Fatalf("got %v/%q, want cache/cached", l.Source(), l.Session().Token)
 	}
-	if !hasWarning(l, lease.ErrRenewFailed) || !hasWarning(l, lease.ErrBackendUnavailable) {
-		t.Fatalf("warnings = %v, want ErrRenewFailed and ErrBackendUnavailable", l.Warnings())
+	if !hasWarning(l, lease.ErrRefreshSkipped) || !hasWarning(l, lease.ErrBackendUnavailable) || hasWarning(l, lease.ErrRenewFailed) {
+		t.Fatalf("warnings = %v, want ErrRefreshSkipped and ErrBackendUnavailable only", l.Warnings())
 	}
 	if h.renews.Load() != 0 || h.signIns.Load() != 0 {
 		t.Fatalf("renews=%d signIns=%d, want 0/0", h.renews.Load(), h.signIns.Load())
@@ -770,5 +773,108 @@ func TestRenewedSessionStillDueWarns(t *testing.T) {
 	r, err := h.provider.Refresh(t.Context())
 	if err != nil || !hasWarning(r, lease.ErrRefreshStillDue) {
 		t.Fatalf("Refresh() err=%v warnings=%v", err, r.Warnings())
+	}
+}
+
+// A renewal cut short by the caller's own context (Ctrl-C) must not hold off
+// early renewal for every other call; a timeout inside Renew, with the
+// caller's context still live, does.
+func TestCancelledRenewRecordsNoHoldOff(t *testing.T) {
+	cases := []struct {
+		name        string
+		refresh     bool // Refresh, else Acquire's early refresh
+		cancel      bool // Renew cancels the caller's context
+		renewErr    error
+		wantHoldOff bool
+	}{
+		{"early refresh cancelled", false, true, context.Canceled, false},
+		{"refresh cancelled", true, true, context.Canceled, false},
+		{"early refresh internal timeout", false, false, context.DeadlineExceeded, true},
+		{"refresh internal timeout", true, false, context.DeadlineExceeded, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newMem()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			h := newHarness(t, st, withRefreshAt, func(c *lease.Config[session]) {
+				c.Renew = func(context.Context, session) (session, error) {
+					if tc.cancel {
+						cancel()
+					}
+					return session{}, tc.renewErr
+				}
+			})
+			h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(30 * time.Minute)})
+			if tc.refresh {
+				_, _ = h.provider.Refresh(ctx)
+			} else {
+				_, _ = h.provider.Acquire(ctx)
+			}
+			if got := !readEnv(t, st).RefreshRetryAt.IsZero(); got != tc.wantHoldOff {
+				t.Fatalf("hold-off recorded = %v, want %v", got, tc.wantHoldOff)
+			}
+		})
+	}
+}
+
+// A stored hold-off further away than RefreshRetry can only come from a clock
+// that stepped back; it must not block early renewal.
+func TestHoldOffBeyondRefreshRetryIsIgnored(t *testing.T) {
+	cases := []struct {
+		name      string
+		retryAt   time.Time
+		wantHeld  bool
+		wantRenew int32
+	}{
+		{"within RefreshRetry holds off", t0.Add(30 * time.Second), true, 0},
+		{"exactly RefreshRetry holds off", t0.Add(lease.DefaultRefreshRetry), true, 0},
+		{"beyond RefreshRetry is ignored", t0.Add(2 * time.Hour), false, 1},
+		{"in the past is ignored", t0.Add(-time.Second), false, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, newMem(), withRefreshAt)
+			seedEnv(t, h.st, session{User: "alice", Token: "cached", Expires: t0.Add(30 * time.Minute)},
+				map[string]any{"refresh_retry_at": tc.retryAt})
+			st := h.provider.Status(t.Context())
+			wantStatus := time.Time{}
+			if tc.wantHeld {
+				wantStatus = tc.retryAt
+			}
+			if st.RefreshDue == tc.wantHeld || !st.RefreshRetryAt.Equal(wantStatus) {
+				t.Fatalf("Status() = %+v, want RefreshDue=%v RefreshRetryAt=%v", st, !tc.wantHeld, wantStatus)
+			}
+			if _, err := h.provider.Acquire(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if h.renews.Load() != tc.wantRenew {
+				t.Fatalf("renews = %d, want %d", h.renews.Load(), tc.wantRenew)
+			}
+		})
+	}
+}
+
+// When the session has left the margin, a failed Renew is followed by SignIn;
+// if SignIn fails too, the entry must not be flagged or held off.
+func TestFallbackSignInFailureLeavesEntryUnchanged(t *testing.T) {
+	for _, renewErr := range []error{errNetwork, errRenewNow} {
+		t.Run(renewErr.Error(), func(t *testing.T) {
+			st := newMem()
+			h := newHarness(t, st, withRefreshAt, func(c *lease.Config[session]) {
+				c.SignIn = func(context.Context) (session, error) { return session{}, errors.New("portal down") }
+			})
+			h.renewErr = renewErr
+			h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(30 * time.Second)})
+			if _, err := h.provider.Acquire(t.Context()); err == nil {
+				t.Fatal("Acquire() succeeded without a session")
+			}
+			if env := readEnv(t, st); env.RenewNext || !env.RefreshRetryAt.IsZero() {
+				t.Fatalf("entry changed: %+v", env)
+			}
+			if s, ok := h.stored(t); !ok || s.Token != "cached" {
+				t.Fatalf("stored = %+v, %v", s, ok)
+			}
+		})
 	}
 }

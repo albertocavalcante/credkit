@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -105,5 +106,93 @@ func TestFinishAndForgetReportMissingLock(t *testing.T) {
 	warnings, err := p.ForgetWithWarnings(t.Context())
 	if err != nil || len(warnings) != 1 || !errors.Is(warnings[0], ErrLockUnavailable) {
 		t.Fatalf("ForgetWithWarnings() = %v, %v", warnings, err)
+	}
+}
+
+// ctxStore is an in-memory secret.Store that, like real backends, refuses work
+// once its context is done.
+type ctxStore struct {
+	mu   sync.Mutex
+	data map[secret.Key][]byte
+}
+
+func (s *ctxStore) Put(ctx context.Context, k secret.Key, v []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data[k] = append([]byte(nil), v...)
+	return nil
+}
+
+func (s *ctxStore) Get(ctx context.Context, k secret.Key) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.data[k]
+	if !ok {
+		return nil, secret.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+
+func (s *ctxStore) Delete(ctx context.Context, k secret.Key) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.data, k)
+	return nil
+}
+
+// The entry changes that follow a failed Renew still land after the caller's
+// context is cancelled (Ctrl-C mid-renewal), as Finish's do.
+func TestRenewFailureWritesSurviveCancelledContext(t *testing.T) {
+	type sess struct{ Token string }
+	cases := []struct {
+		name     string
+		outcome  Outcome
+		mode     renewMode
+		wantGone bool
+		wantFlag bool
+	}{
+		{"discard deletes", Discard, renewFallback, true, false},
+		{"renew-next flags", RenewNext, renewExplicit, false, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &ctxStore{data: map[secret.Key][]byte{}}
+			p, err := New(Config[sess]{
+				Store:   st,
+				Key:     secret.Key{Service: "portal.example.com", Account: "alice"},
+				LockDir: filepath.Join(t.TempDir(), "l"),
+				Codec:   JSONCodec[sess]{},
+				Renew:   func(context.Context, sess) (sess, error) { return sess{}, errors.New("rejected") },
+				SignIn:  func(context.Context) (sess, error) { return sess{Token: "t"}, nil },
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var warnings []error
+			p.save(t.Context(), []byte(`{"Token":"t"}`), SignedIn, &warnings)
+			e, ok := p.read(t.Context(), false, &warnings)
+			if !ok || len(warnings) != 0 {
+				t.Fatalf("seed: ok=%v warnings=%v", ok, warnings)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			p.recordRenewFailure(ctx, e, tc.outcome, tc.mode, &warnings)
+			if len(warnings) != 0 {
+				t.Fatalf("warnings = %v", warnings)
+			}
+			after, ok := p.read(t.Context(), false, &warnings)
+			if ok == tc.wantGone || (ok && after.renewNext != tc.wantFlag) {
+				t.Fatalf("after: present=%v renewNext=%v, want gone=%v flag=%v", ok, after.renewNext, tc.wantGone, tc.wantFlag)
+			}
+		})
 	}
 }
