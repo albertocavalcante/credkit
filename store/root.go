@@ -9,7 +9,44 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
+
+// stagingPrefix names the private temporary files used while writing. A crash
+// can leave one behind; staleStagingAge is how old one must be before it is
+// swept as abandoned (a live write finishes in far less).
+const (
+	stagingPrefix   = ".credkit-write-"
+	staleStagingAge = 10 * time.Minute
+)
+
+// linkFile is the hard-link step of CreateSecureAt, a seam so tests can
+// simulate filesystems without hard links (exFAT, some SMB and FUSE mounts).
+var linkFile = func(r *os.Root, oldname, newname string) error { return r.Link(oldname, newname) }
+
+// sweepStaging removes abandoned staging files in r: those older than
+// staleStagingAge and, when target is non-nil, any that are another hard link
+// to target (a crash between link and cleanup leaves one, which would keep a
+// deleted credential's bytes on disk). Failures are ignored: it is best effort.
+func sweepStaging(r *os.Root, target os.FileInfo, now time.Time) {
+	entries, err := fs.ReadDir(r.FS(), ".")
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, stagingPrefix) {
+			continue
+		}
+		info, err := r.Lstat(name)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if now.Sub(info.ModTime()) > staleStagingAge || (target != nil && os.SameFile(info, target)) {
+			_ = r.Remove(name)
+		}
+	}
+}
 
 // openDirectory treats rootDir as a caller-trusted boundary, including an
 // intentional symlink there. Descendants must be real directories within it.
@@ -111,7 +148,7 @@ func WriteSecureAt(rootDir, name string, data []byte) error {
 	if _, err = regularInfo(r, base); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("inspect destination: %w", err)
 	}
-	temporary := ".credkit-write-" + rand.Text()
+	temporary := stagingPrefix + rand.Text()
 	f, err := r.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, FilePerm)
 	if err != nil {
 		return fmt.Errorf("create temporary credential file: %w", err)
@@ -204,9 +241,12 @@ func RemoveSecureAt(rootDir, name string) error {
 		return err
 	}
 	defer func() { _ = r.Close() }()
-	if _, err := regularInfo(r, base); err != nil {
+	info, err := regularInfo(r, base)
+	if err != nil {
 		return err
 	}
+	// Staging leftovers that are hard links to this file would outlive it.
+	sweepStaging(r, info, time.Now())
 	return r.Remove(base)
 }
 
@@ -282,6 +322,12 @@ func OpenLockSecure(path string) (*os.File, error) {
 // is staged privately and hard-linked into place, so readers never see a
 // partial file and a concurrent creator loses cleanly: the error wraps
 // [fs.ErrExist] and the existing file is untouched.
+//
+// Filesystems without hard links (exFAT, some SMB and FUSE mounts) make the
+// link step fail. CreateSecureAt then creates the file directly with
+// O_EXCL: still create-only, but weaker, because a reader can observe a
+// partially written file and a crash can leave a truncated one behind.
+// Abandoned staging files older than ten minutes are removed on each call.
 func CreateSecureAt(rootDir, name string, data []byte) error {
 	r, base, err := openParent(rootDir, name, true)
 	if err != nil {
@@ -293,7 +339,8 @@ func CreateSecureAt(rootDir, name string, data []byte) error {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("inspect destination: %w", err)
 	}
-	temporary := ".credkit-write-" + rand.Text()
+	sweepStaging(r, nil, time.Now())
+	temporary := stagingPrefix + rand.Text()
 	f, err := r.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, FilePerm)
 	if err != nil {
 		return fmt.Errorf("create temporary credential file: %w", err)
@@ -304,20 +351,57 @@ func CreateSecureAt(rootDir, name string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("inspect temporary credential file: %w", err)
 	}
-	if err := securePermissions(f, info, FilePerm, true); err != nil {
+	if err = securePermissions(f, info, FilePerm, true); err != nil {
 		return fmt.Errorf("secure temporary credential file: %w", err)
 	}
-	if _, err := f.Write(data); err != nil {
+	if _, err = f.Write(data); err != nil {
 		return fmt.Errorf("write credential file: %w", err)
 	}
-	if err := f.Sync(); err != nil {
+	if err = f.Sync(); err != nil {
 		return fmt.Errorf("sync credential file: %w", err)
 	}
-	if err := f.Close(); err != nil {
+	if err = f.Close(); err != nil {
 		return fmt.Errorf("close credential file: %w", err)
 	}
-	if err := r.Link(temporary, base); err != nil {
+	err = linkFile(r, temporary, base)
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, fs.ErrExist):
 		return fmt.Errorf("create credential file: %w", err)
+	}
+	// No hard links here: fall back to a direct exclusive create.
+	return createDirect(r, base, data)
+}
+
+// createDirect creates base with O_EXCL and writes data. A failed write
+// removes the partial file.
+func createDirect(r *os.Root, base string, data []byte) (err error) {
+	f, err := r.OpenFile(base, os.O_CREATE|os.O_EXCL|os.O_WRONLY, FilePerm)
+	if err != nil {
+		return fmt.Errorf("create credential file: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			_ = r.Remove(base)
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("inspect credential file: %w", err)
+	}
+	if err = securePermissions(f, info, FilePerm, true); err != nil {
+		return fmt.Errorf("secure credential file: %w", err)
+	}
+	if _, err = f.Write(data); err != nil {
+		return fmt.Errorf("write credential file: %w", err)
+	}
+	if err = f.Sync(); err != nil {
+		return fmt.Errorf("sync credential file: %w", err)
+	}
+	if err = f.Close(); err != nil {
+		return fmt.Errorf("close credential file: %w", err)
 	}
 	return nil
 }
