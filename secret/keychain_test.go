@@ -144,6 +144,10 @@ func TestKeychainHelperProcess(t *testing.T) {
 		os.Exit(2)
 	}
 	args := os.Args[separator+1:]
+	if mode == "count-spawns" {
+		_ = os.WriteFile(os.Getenv("CREDKIT_KEYCHAIN_SPAWN_MARKER"), []byte("x"), 0o600)
+		os.Exit(0)
+	}
 	if len(args) > 0 && args[0] == "find-generic-password" && !slices.Contains(args, "-w") && mode != "put" && mode != "put-silent-failure" {
 		kind := encodedKind
 		if strings.HasPrefix(mode, "get-legacy") {

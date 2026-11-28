@@ -27,6 +27,9 @@ var (
 	ErrInvalidKey = errors.New("invalid secret key")
 	// ErrAmbiguousEncoding requires an explicit legacy decoding policy.
 	ErrAmbiguousEncoding = errors.New("ambiguous legacy keychain encoding")
+	// ErrValueTooLarge is returned when a value cannot be delivered to the
+	// macOS `security -i` parser, which reads at most 4095 bytes per line.
+	ErrValueTooLarge = errors.New("secret value too large for keychain command line")
 )
 
 // Key identifies a secret without containing secret material.
@@ -143,13 +146,21 @@ const encodedPrefix = "b64:"
 // encodedKind is metadata, separate from arbitrary legacy password bytes.
 const encodedKind = "credkit.base64.v1"
 
+// maxCommandLine is the longest line, including its newline, that
+// `security -i` reads without truncating. Longer input would be silently split
+// into a truncated write followed by a garbage command, so Put refuses first.
+const maxCommandLine = 4095
+
 // Put creates or updates a generic-password item.
 //
 // The secret is delivered to `security -i` on stdin, never in process
 // arguments. `security add-generic-password -w` with no value reads the
 // password from the controlling terminal (it prompts), not from stdin, so it
 // cannot be used non-interactively. Interactive mode also exits 0 when the
-// command fails, so Put reads the item back to confirm the write.
+// command fails, so Put reads the item back to confirm the write. Because
+// `security -i` reads at most 4095 bytes per line, Put returns ErrValueTooLarge
+// for a value whose command line would exceed that; the base64 encoding makes
+// the limit roughly 3 KB of raw value. Keep large blobs in a FileStore.
 func (s KeychainStore) Put(ctx context.Context, key Key, value []byte) error {
 	if s.LegacyEncoding < LegacyRejectAmbiguous || s.LegacyEncoding > LegacyBase64 {
 		return errors.New("invalid legacy encoding policy")
@@ -160,6 +171,9 @@ func (s KeychainStore) Put(ctx context.Context, key Key, value []byte) error {
 	encoded := encodedPrefix + base64.StdEncoding.EncodeToString(value)
 	script := "add-generic-password -a " + quoteArg(key.Account) +
 		" -s " + quoteArg(key.Service) + " -D " + encodedKind + " -U -w " + encoded + "\n"
+	if len(script) > maxCommandLine {
+		return fmt.Errorf("put keychain secret: %w", ErrValueTooLarge)
+	}
 	if _, err := s.run(ctx, []byte(script), "-i"); err != nil {
 		return fmt.Errorf("put keychain secret: %w", err)
 	}
@@ -263,6 +277,9 @@ func (s KeychainStore) run(ctx context.Context, input []byte, args ...string) ([
 		commandContext = exec.CommandContext
 	}
 	cmd := commandContext(ctx, executable, args...)
+	if s.CommandContext == nil {
+		cmd.Env = minimalEnv()
+	}
 	if input != nil {
 		cmd.Stdin = bytes.NewReader(input)
 	}
@@ -272,6 +289,19 @@ func (s KeychainStore) run(ctx context.Context, input []byte, args ...string) ([
 		return nil, err
 	}
 	return stdout.Bytes(), nil
+}
+
+// minimalEnv is the environment given to the default security child. It keeps
+// only what the tool needs to locate the login keychain, so unrelated secrets
+// in the parent environment are not inherited.
+func minimalEnv() []string {
+	env := []string{"PATH=/usr/bin:/bin"}
+	for _, name := range []string{"HOME", "USER", "LOGNAME"} {
+		if v, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+v)
+		}
+	}
+	return env
 }
 
 // quoteArg double-quotes a value for the `security -i` command parser.
