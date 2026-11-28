@@ -71,7 +71,8 @@ flowchart LR
 ```
 
 Plain storage is the default. A `secret.FileStore` writes 0600 files in a 0700
-directory:
+directory. Keep sessions and locks under the **state** directory
+(`store.XDGStateDir`), not the config directory: they are regenerable.
 
 ```go
 type Session struct {
@@ -80,22 +81,24 @@ type Session struct {
     Expires time.Time `json:"expires"`
 }
 
-dir, _ := store.XDGConfigDir("mycli")
+state, _ := store.XDGStateDir("mycli")
 p, err := lease.New(lease.Config[Session]{
-    Store:            secret.FileStore{Dir: filepath.Join(dir, "sessions")},
+    Store:            secret.FileStore{Dir: filepath.Join(state, "sessions")},
     Key:              secret.Key{Service: "portal.example.com", Account: "alice"},
-    LockDir:          filepath.Join(dir, "locks"),
+    LockDir:          filepath.Join(state, "locks"),
     Margin:           2 * time.Minute,
-    Encode:           func(s Session) ([]byte, error) { return json.Marshal(s) },
-    Decode:           func(b []byte) (s Session, err error) { return s, json.Unmarshal(b, &s) },
+    LockWait:         2 * time.Minute, // default 30s is short next to interactive SSO/MFA
+    Codec:            lease.JSONCodec[Session]{},
     Expiry:           func(s Session) (time.Time, bool) { return s.Expires, !s.Expires.IsZero() },
     Identity:         func(s Session) string { return s.User },
     ExpectedIdentity: "alice",
     SignIn:           func(ctx context.Context) (Session, error) { return portal.Login(ctx) },
-    Classify: func(err error) lease.Outcome {
+    Classify: func(err error, s Session) lease.Outcome {
         switch {
+        case errors.Is(err, portal.ErrUnauthorized) && time.Now().Before(s.Expires):
+            return lease.RenewNext // revoked early: try renewing before a full sign-in
         case errors.Is(err, portal.ErrUnauthorized):
-            return lease.Discard // the server rejected the session
+            return lease.Discard // expired and rejected
         default:
             return lease.Keep // maintenance, network errors, timeouts
         }
@@ -106,12 +109,24 @@ l, err := p.Acquire(ctx)
 if err != nil {
     return err
 }
-for _, w := range l.Warnings() { // corrupt entry, unavailable store, ...
+for _, w := range l.Warnings() { // corrupt entry, unavailable store or lock, ...
     fmt.Fprintln(os.Stderr, "warning:", w)
 }
 err = portal.Do(ctx, l.Session())
 _ = l.Finish(ctx, err) // Discard deletes the cached session, Keep leaves it
 ```
+
+Commands a CLI usually needs:
+
+| Command | Call |
+|---|---|
+| `auth status` | `p.Status(ctx)`: presence, source, expiry, identity, freshness; never signs in, renews or exposes the session |
+| `auth login` (force) | `p.AcquireFresh(ctx)`: ignores the cache and renewal, signs in, replaces the entry |
+| `auth logout` | `p.Forget(ctx)`: deletes the entry under the lock; idempotent |
+
+`Classify` also sees errors from `Renew`, with the cached session. `Finish` keeps
+working when the context is cancelled (Ctrl-C does not lose a `Discard`), bounded
+by `LockWait`.
 
 Encryption is opt-in. Wrap any store in a `secret.SealedStore`; the 32-byte data
 key lives in a separate store, typically the macOS Keychain, so it stays well
@@ -120,22 +135,38 @@ under the 4095-byte `security -i` line limit (`KeychainStore.Put` returns
 
 ```go
 sealed := &secret.SealedStore{
-    Blobs: secret.FileStore{Dir: filepath.Join(dir, "sessions")},
-    Keys:  secret.KeychainStore{}, // data key "key-v1" under service "credkit.sealed"
+    Blobs:      secret.FileStore{Dir: filepath.Join(state, "sessions")},
+    Keys:       secret.KeychainStore{},
+    KeyService: "mycli.example.com", // required, unique per application
 }
 // Use `sealed` as lease.Config.Store. A blob that cannot be opened returns
 // secret.ErrSealedCorrupt and the provider treats the entry as absent.
 ```
 
+> [!IMPORTANT]
+> Threat model. Sealing protects data at rest against backups, file sync and
+> accidental commits. It does not stop malware running as the same user: any
+> process of that user can read Keychain items created through
+> `/usr/bin/security`, including the data key. Plain `FileStore` remains the
+> default; sealing is an opt-in layer, not a requirement.
+
 Notes:
 
-- A second process that needs a new session waits (bounded by `LockWait`) on an
-  advisory `flock`/`LockFileEx` lock, then re-reads what the first saved.
-- `Config.LockDir` is refused inside a git work tree or a cloud-synced folder
-  (iCloud, Dropbox, OneDrive, Google Drive) unless `AllowUnsafeLocation` is set.
-  Run `store.CheckSafeLocation` on your `FileStore` directory for the same guard.
+- A second process that needs a new session waits on an advisory
+  `flock`/`LockFileEx` lock (bounded by `LockWait`; negative waits until the
+  context ends), then re-reads what the first saved. Where locking is
+  unsupported (some network filesystems) the provider runs unlocked and warns
+  with `ErrLockUnavailable`.
+- `lease.New` refuses a lock directory or store directory inside a git work tree
+  or a cloud-synced folder (iCloud, Dropbox, OneDrive, Google Drive) unless
+  `AllowUnsafeLocation` is set; expose that as an end-user override. A home
+  directory that is itself a work tree (dotfiles) does not count.
 - `Lease`, `lease.Secret` and the session never print through `fmt`, `slog` or
   JSON; use `l.Session()` deliberately.
+- The stored envelope has a format version. An older binary treats a newer
+  envelope as corrupt and replaces it, so do not mix versions on one cache.
+- A margin at least as long as the session lifetime defeats caching; `Acquire`
+  warns with `ErrShortLived`.
 
 ### Profile Management
 

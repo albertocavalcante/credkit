@@ -18,6 +18,9 @@ func tryLock(f *os.File) (bool, error) {
 			continue
 		case errors.Is(err, syscall.EWOULDBLOCK):
 			return false, nil
+		case errors.Is(err, syscall.ENOTSUP), errors.Is(err, syscall.EOPNOTSUPP),
+			errors.Is(err, syscall.ENOLCK), errors.Is(err, syscall.ENOSYS):
+			return false, errLockUnsupported
 		default:
 			return false, err
 		}

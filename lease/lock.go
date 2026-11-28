@@ -11,6 +11,15 @@ import (
 // Config.LockWait.
 var ErrLockTimeout = errors.New("timed out waiting for session lock")
 
+// errLockUnsupported is returned by tryLock where advisory locking does not
+// exist or the filesystem refuses it (some network mounts). The provider then
+// runs without the lock and warns.
+var errLockUnsupported = errors.New("advisory locking unsupported")
+
+// lockAttempt is tryLock behind a seam so tests can simulate platforms or
+// filesystems without locking.
+var lockAttempt = tryLock
+
 const lockPoll = 20 * time.Millisecond
 
 // fileLock is an advisory, process-wide exclusive lock on an open file. The
@@ -19,14 +28,19 @@ type fileLock struct {
 	f *os.File
 }
 
-// acquire polls tryLock until it succeeds, ctx ends or wait elapses.
+// acquire polls tryLock until it succeeds, ctx ends or wait elapses. A negative
+// wait has no deadline: only ctx ends it.
 func acquire(ctx context.Context, f *os.File, wait time.Duration) (*fileLock, error) {
-	deadline := time.NewTimer(wait)
-	defer deadline.Stop()
+	var expired <-chan time.Time
+	if wait >= 0 {
+		deadline := time.NewTimer(wait)
+		defer deadline.Stop()
+		expired = deadline.C
+	}
 	tick := time.NewTicker(lockPoll)
 	defer tick.Stop()
 	for {
-		ok, err := tryLock(f)
+		ok, err := lockAttempt(f)
 		if err != nil {
 			return nil, err
 		}
@@ -36,7 +50,7 @@ func acquire(ctx context.Context, f *os.File, wait time.Duration) (*fileLock, er
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		case <-deadline.C:
+		case <-expired:
 			return nil, ErrLockTimeout
 		case <-tick.C:
 		}
@@ -44,6 +58,9 @@ func acquire(ctx context.Context, f *os.File, wait time.Duration) (*fileLock, er
 }
 
 func (l *fileLock) release() {
+	if l == nil {
+		return
+	}
 	_ = unlock(l.f)
 	_ = l.f.Close()
 }

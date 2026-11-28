@@ -2,12 +2,7 @@
 
 package lease
 
-import (
-	"errors"
-	"os"
-)
-
-var errLockUnsupported = errors.New("session locking is unsupported on this platform")
+import "os"
 
 func tryLock(*os.File) (bool, error) { return false, errLockUnsupported }
 

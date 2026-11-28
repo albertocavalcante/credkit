@@ -20,6 +20,8 @@ func tryLock(f *os.File) (bool, error) {
 		return true, nil
 	case errors.Is(err, windows.ERROR_LOCK_VIOLATION):
 		return false, nil
+	case errors.Is(err, windows.ERROR_NOT_SUPPORTED), errors.Is(err, windows.ERROR_INVALID_FUNCTION):
+		return false, errLockUnsupported
 	default:
 		return false, err
 	}

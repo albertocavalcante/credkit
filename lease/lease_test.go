@@ -39,7 +39,7 @@ var (
 	errRenewNow = errors.New("token about to be revoked")
 )
 
-func classify(err error) lease.Outcome {
+func classify(err error, _ session) lease.Outcome {
 	switch {
 	case errors.Is(err, errRejected):
 		return lease.Discard
@@ -60,7 +60,10 @@ type memStore struct {
 
 func newMem() *memStore { return &memStore{data: map[secret.Key][]byte{}} }
 
-func (m *memStore) Put(_ context.Context, k secret.Key, v []byte) error {
+func (m *memStore) Put(ctx context.Context, k secret.Key, v []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failPut != nil {
@@ -71,7 +74,10 @@ func (m *memStore) Put(_ context.Context, k secret.Key, v []byte) error {
 	return nil
 }
 
-func (m *memStore) Get(_ context.Context, k secret.Key) ([]byte, error) {
+func (m *memStore) Get(ctx context.Context, k secret.Key) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failGet != nil {
@@ -84,7 +90,10 @@ func (m *memStore) Get(_ context.Context, k secret.Key) ([]byte, error) {
 	return bytes.Clone(v), nil
 }
 
-func (m *memStore) Delete(_ context.Context, k secret.Key) error {
+func (m *memStore) Delete(ctx context.Context, k secret.Key) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failDelete != nil {
@@ -119,8 +128,7 @@ func newHarness(t *testing.T, st secret.Store, opts ...option) *harness {
 		Clock:            func() time.Time { return h.now },
 		Margin:           time.Minute,
 		LockWait:         5 * time.Second,
-		Encode:           func(s session) ([]byte, error) { return json.Marshal(s) },
-		Decode:           func(b []byte) (s session, err error) { return s, json.Unmarshal(b, &s) },
+		Codec:            lease.JSONCodec[session]{},
 		Expiry:           func(s session) (time.Time, bool) { return s.Expires, !s.Expires.IsZero() },
 		Identity:         func(s session) string { return s.User },
 		ExpectedIdentity: "alice",
@@ -328,8 +336,14 @@ func TestBrokenBackendBehavesAsNoCache(t *testing.T) {
 	if l.Source() != lease.SignedIn || !hasWarning(l, lease.ErrBackendUnavailable) {
 		t.Fatalf("source=%v warnings=%v", l.Source(), l.Warnings())
 	}
-	if err := l.Finish(t.Context(), errRejected); err == nil {
-		t.Log("Finish tolerated a broken backend") // delete path reports the backend error
+	st.failDelete = errors.New("keychain locked")
+	if err := l.Finish(t.Context(), errRejected); !errors.Is(err, lease.ErrBackendUnavailable) {
+		t.Fatalf("Finish() on a broken backend = %v, want ErrBackendUnavailable", err)
+	}
+	// A storage failure leaves Finish retryable.
+	st.failGet, st.failDelete = nil, nil
+	if err := l.Finish(t.Context(), errRejected); err != nil {
+		t.Fatalf("retried Finish() = %v", err)
 	}
 }
 
@@ -401,7 +415,10 @@ func TestFinishLeavesNewerSessionAlone(t *testing.T) {
 
 func TestRenewNextWithoutRenewSignsInAgain(t *testing.T) {
 	h := newHarness(t, newMem(), func(c *lease.Config[session]) { c.Renew = nil })
-	l, _ := h.provider.Acquire(t.Context())
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := l.Finish(t.Context(), errRenewNow); err != nil {
 		t.Fatal(err)
 	}
@@ -420,8 +437,7 @@ func TestConcurrentGoroutinesSignInOnce(t *testing.T) {
 			Key:     testKey,
 			LockDir: filepath.Join(dir, "locks"),
 			Margin:  time.Minute,
-			Encode:  func(s session) ([]byte, error) { return json.Marshal(s) },
-			Decode:  func(b []byte) (s session, err error) { return s, json.Unmarshal(b, &s) },
+			Codec:   lease.JSONCodec[session]{},
 			Expiry:  func(s session) (time.Time, bool) { return s.Expires, true },
 			SignIn: func(context.Context) (session, error) {
 				signIns.Add(1)
@@ -500,8 +516,7 @@ func TestLeaseHelperProcess(t *testing.T) {
 		Key:     testKey,
 		LockDir: filepath.Join(dir, "locks"),
 		Margin:  time.Minute,
-		Encode:  func(s session) ([]byte, error) { return json.Marshal(s) },
-		Decode:  func(b []byte) (s session, err error) { return s, json.Unmarshal(b, &s) },
+		Codec:   lease.JSONCodec[session]{},
 		Expiry:  func(s session) (time.Time, bool) { return s.Expires, true },
 		SignIn: func(context.Context) (session, error) {
 			name := filepath.Join(dir, "signins", fmt.Sprint(os.Getpid()))
@@ -564,7 +579,7 @@ func TestPlainFileStoreAndOptInSealed(t *testing.T) {
 			dir := t.TempDir()
 			var st secret.Store = secret.FileStore{Dir: filepath.Join(dir, "sessions")}
 			if tc.sealed {
-				st = &secret.SealedStore{Blobs: st, Keys: secret.FileStore{Dir: filepath.Join(dir, "keys")}}
+				st = &secret.SealedStore{Blobs: st, Keys: secret.FileStore{Dir: filepath.Join(dir, "keys")}, KeyService: "mycli.example.com"}
 			}
 			h := newHarness(t, st, func(c *lease.Config[session]) {
 				c.SignIn = func(context.Context) (session, error) {
@@ -599,7 +614,7 @@ func TestPlainFileStoreAndOptInSealed(t *testing.T) {
 func TestSealedCorruptEntryIsDiscarded(t *testing.T) {
 	dir := t.TempDir()
 	blobs := secret.FileStore{Dir: filepath.Join(dir, "sessions")}
-	sealed := &secret.SealedStore{Blobs: blobs, Keys: secret.FileStore{Dir: filepath.Join(dir, "keys")}}
+	sealed := &secret.SealedStore{Blobs: blobs, Keys: secret.FileStore{Dir: filepath.Join(dir, "keys")}, KeyService: "mycli.example.com"}
 	h := newHarness(t, sealed)
 	if _, err := h.provider.Acquire(t.Context()); err != nil {
 		t.Fatal(err)
@@ -659,7 +674,7 @@ func TestErrorsNeverContainSession(t *testing.T) {
 	const token = "decoder-visible-token"
 	st := newMem()
 	h := newHarness(t, st, func(c *lease.Config[session]) {
-		c.Decode = func(b []byte) (session, error) { return session{}, fmt.Errorf("bad %s", b) }
+		c.Codec = leakyCodec{}
 	})
 	h.seed(t, session{User: "alice", Token: token, Expires: t0.Add(time.Hour)})
 	l, err := h.provider.Acquire(t.Context())
@@ -682,8 +697,7 @@ func TestUnsafeLocationRefusedUnlessAllowed(t *testing.T) {
 		Store:   newMem(),
 		Key:     testKey,
 		LockDir: filepath.Join(repo, "locks"),
-		Encode:  func(s session) ([]byte, error) { return json.Marshal(s) },
-		Decode:  func(b []byte) (s session, err error) { return s, json.Unmarshal(b, &s) },
+		Codec:   lease.JSONCodec[session]{},
 		SignIn:  func(context.Context) (session, error) { return session{User: "alice"}, nil },
 	}
 	if _, err := lease.New(base); !errors.Is(err, store.ErrUnsafeLocation) {
@@ -703,8 +717,7 @@ func TestNewValidatesConfig(t *testing.T) {
 	good := func() lease.Config[session] {
 		return lease.Config[session]{
 			Store: newMem(), Key: testKey, LockDir: t.TempDir(),
-			Encode: func(s session) ([]byte, error) { return nil, nil },
-			Decode: func([]byte) (session, error) { return session{}, nil },
+			Codec:  lease.JSONCodec[session]{},
 			SignIn: func(context.Context) (session, error) { return session{}, nil },
 		}
 	}
@@ -713,9 +726,13 @@ func TestNewValidatesConfig(t *testing.T) {
 		"no key":      func(c *lease.Config[session]) { c.Key = secret.Key{} },
 		"no lock dir": func(c *lease.Config[session]) { c.LockDir = "" },
 		"margin":      func(c *lease.Config[session]) { c.Margin = -1 },
-		"no encode":   func(c *lease.Config[session]) { c.Encode = nil },
-		"no decode":   func(c *lease.Config[session]) { c.Decode = nil },
-		"no sign-in":  func(c *lease.Config[session]) { c.SignIn = nil },
+		"no codec":    func(c *lease.Config[session]) { c.Codec = nil },
+		"bad key":     func(c *lease.Config[session]) { c.Key = secret.Key{Service: "a\nb", Account: "x"} },
+		"identity without expected": func(c *lease.Config[session]) {
+			c.Identity = func(session) string { return "" }
+		},
+		"expected without identity": func(c *lease.Config[session]) { c.ExpectedIdentity = "alice" },
+		"no sign-in":                func(c *lease.Config[session]) { c.SignIn = nil },
 	}
 	for name, mutate := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -738,4 +755,290 @@ func readableToken(b []byte, token string) bool {
 		Session []byte `json:"session"`
 	}
 	return json.Unmarshal(b, &env) == nil && bytes.Contains(env.Session, []byte(token))
+}
+
+// leakyCodec fails decoding with an error that quotes the input, as a sloppy
+// caller codec might.
+type leakyCodec struct{ lease.JSONCodec[session] }
+
+func (leakyCodec) Decode(b []byte) (session, error) { return session{}, fmt.Errorf("bad %s", b) }
+
+func TestFreshnessMarginBoundary(t *testing.T) {
+	cases := []struct {
+		name      string
+		remaining time.Duration
+		wantCache bool
+	}{
+		{"one ns past the margin is reused", time.Minute + time.Nanosecond, true},
+		{"exactly the margin is renewed", time.Minute, false},
+		{"one ns short of the margin is renewed", time.Minute - time.Nanosecond, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, newMem())
+			h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(tc.remaining)})
+			l, err := h.provider.Acquire(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := l.Source() == lease.FromCache; got != tc.wantCache {
+				t.Fatalf("source = %v, want cache=%v", l.Source(), tc.wantCache)
+			}
+		})
+	}
+}
+
+func TestShortLivedSessionWarns(t *testing.T) {
+	h := newHarness(t, newMem(), func(c *lease.Config[session]) { c.Margin = 2 * time.Hour })
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasWarning(l, lease.ErrShortLived) {
+		t.Fatalf("warnings = %v, want ErrShortLived", l.Warnings())
+	}
+}
+
+func TestWarningsAreNotDuplicated(t *testing.T) {
+	st := newMem()
+	st.failGet, st.failPut = errors.New("down"), errors.New("down")
+	h := newHarness(t, st)
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(l.Warnings()); n != 2 { // one failed read, one failed write
+		t.Fatalf("warnings = %d (%v), want 2", n, l.Warnings())
+	}
+}
+
+func TestFinishSurvivesCancelledContext(t *testing.T) {
+	h := newHarness(t, newMem())
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel() // the CLI was interrupted
+	if err := l.Finish(ctx, errRejected); err != nil {
+		t.Fatalf("Finish() = %v", err)
+	}
+	if _, ok := h.stored(t); ok {
+		t.Fatal("Discard was lost to a cancelled context")
+	}
+}
+
+func TestFinishRetryableAfterLockTimeout(t *testing.T) {
+	st := newMem()
+	shared := filepath.Join(t.TempDir(), "locks")
+	h := newHarness(t, st, func(c *lease.Config[session]) { c.LockDir = shared; c.LockWait = 100 * time.Millisecond })
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another process holds the lock (mid sign-in).
+	started, release := make(chan struct{}), make(chan struct{})
+	holder := newHarness(t, newMem(), func(c *lease.Config[session]) {
+		c.LockDir = shared
+		c.SignIn = func(context.Context) (session, error) {
+			close(started)
+			<-release
+			return session{User: "alice", Token: "x", Expires: t0.Add(time.Hour)}, nil
+		}
+	})
+	done := make(chan error, 1)
+	go func() { _, err := holder.provider.AcquireFresh(t.Context()); done <- err }()
+	<-started
+	if err := l.Finish(t.Context(), errRejected); !errors.Is(err, lease.ErrLockTimeout) {
+		t.Fatalf("Finish() = %v, want ErrLockTimeout", err)
+	}
+	if _, ok := h.stored(t); !ok {
+		t.Fatal("entry vanished without the lock")
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Finish(t.Context(), errRejected); err != nil {
+		t.Fatalf("retried Finish() = %v", err)
+	}
+	if _, ok := h.stored(t); ok {
+		t.Fatal("retried Finish did not discard")
+	}
+}
+
+func TestFinishAfterRenewedLease(t *testing.T) {
+	h := newHarness(t, newMem())
+	h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(time.Second)})
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil || l.Source() != lease.Renewed {
+		t.Fatalf("source = %v, err = %v", l.Source(), err)
+	}
+	if err := l.Finish(t.Context(), errRejected); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.stored(t); ok {
+		t.Fatal("renewed session was not discarded")
+	}
+}
+
+func TestFailedSaveNeverTouchesOlderEntry(t *testing.T) {
+	st := newMem()
+	h := newHarness(t, st)
+	old := session{User: "alice", Token: "old", Expires: t0.Add(time.Second)}
+	h.seed(t, old)
+	st.failPut = errors.New("disk full")
+	l, err := h.provider.Acquire(t.Context()) // renews, cannot save
+	if err != nil || l.Source() != lease.Renewed || !hasWarning(l, lease.ErrBackendUnavailable) {
+		t.Fatalf("source=%v err=%v warnings=%v", l.Source(), err, l.Warnings())
+	}
+	st.failPut = nil
+	if err := l.Finish(t.Context(), errRejected); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := h.stored(t); !ok || got.Token != "old" {
+		t.Fatalf("older entry changed by an unsaved lease: %+v %v", got, ok)
+	}
+}
+
+func TestClassifySeesTheSession(t *testing.T) {
+	var seen []string
+	h := newHarness(t, newMem(), func(c *lease.Config[session]) {
+		c.Classify = func(err error, s session) lease.Outcome {
+			seen = append(seen, s.Token)
+			if errors.Is(err, errRejected) && s.Expires.After(t0) {
+				return lease.RenewNext // rejected before expiry
+			}
+			return lease.Discard
+		}
+	})
+	h.renewErr = errRejected
+	h.seed(t, session{User: "alice", Token: "cached", Expires: t0.Add(time.Second)})
+	l, err := h.provider.Acquire(t.Context()) // renew fails, classified with the cached session
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Finish(t.Context(), errRejected); err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 2 || seen[0] != "cached" || seen[1] != "signin-1" {
+		t.Fatalf("Classify saw %v, want [cached signin-1]", seen)
+	}
+}
+
+func TestStatusIsReadOnlyAndSecretFree(t *testing.T) {
+	st := newMem()
+	h := newHarness(t, st)
+	if got := h.provider.Status(t.Context()); got.Present {
+		t.Fatalf("Status() on empty cache = %+v", got)
+	}
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = l
+	got := h.provider.Status(t.Context())
+	if !got.Present || got.Source != lease.SignedIn || got.Identity != "alice" || !got.HasExpiry ||
+		!got.Expires.Equal(t0.Add(time.Hour)) || !got.Fresh || got.SavedAt.IsZero() {
+		t.Fatalf("Status() = %+v", got)
+	}
+	if h.signIns.Load() != 1 || h.renews.Load() != 0 {
+		t.Fatal("Status triggered a sign-in or renewal")
+	}
+	if strings.Contains(fmt.Sprintf("%+v", got), "signin-1") {
+		t.Fatal("Status exposes the session")
+	}
+	h.now = t0.Add(59*time.Minute + 30*time.Second) // inside the margin
+	if got := h.provider.Status(t.Context()); !got.Present || got.Fresh {
+		t.Fatalf("Status() near expiry = %+v", got)
+	}
+	_ = st.Put(t.Context(), testKey, []byte("garbage"))
+	bad := h.provider.Status(t.Context())
+	if bad.Present || len(bad.Warnings) == 0 {
+		t.Fatalf("Status() on corrupt entry = %+v", bad)
+	}
+	if _, ok := st.data[testKey]; !ok {
+		t.Fatal("Status deleted the corrupt entry")
+	}
+}
+
+func TestForgetAndAcquireFresh(t *testing.T) {
+	h := newHarness(t, newMem())
+	if _, err := h.provider.Acquire(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := h.provider.AcquireFresh(t.Context())
+	if err != nil || fresh.Source() != lease.SignedIn || h.signIns.Load() != 2 {
+		t.Fatalf("AcquireFresh: source=%v signIns=%d err=%v", fresh.Source(), h.signIns.Load(), err)
+	}
+	if s, _ := h.stored(t); s.Token != "signin-2" {
+		t.Fatalf("stored token = %q, want signin-2", s.Token)
+	}
+	if err := h.provider.Forget(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.stored(t); ok {
+		t.Fatal("Forget left the entry")
+	}
+	if err := h.provider.Forget(t.Context()); err != nil {
+		t.Fatalf("Forget() not idempotent: %v", err)
+	}
+}
+
+func TestCancellationWhileWaitingForLock(t *testing.T) {
+	shared := filepath.Join(t.TempDir(), "locks")
+	started, release := make(chan struct{}), make(chan struct{})
+	holder := newHarness(t, newMem(), func(c *lease.Config[session]) {
+		c.LockDir = shared
+		c.SignIn = func(context.Context) (session, error) {
+			close(started)
+			<-release
+			return session{User: "alice", Token: "x", Expires: t0.Add(time.Hour)}, nil
+		}
+	})
+	done := make(chan error, 1)
+	go func() { _, err := holder.provider.Acquire(t.Context()); done <- err }()
+	<-started
+	for name, wait := range map[string]time.Duration{"bounded": 30 * time.Second, "unbounded": -1} {
+		waiter := newHarness(t, newMem(), func(c *lease.Config[session]) { c.LockDir = shared; c.LockWait = wait })
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		_, err := waiter.provider.Acquire(ctx)
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("%s wait: Acquire() = %v, want context deadline", name, err)
+		}
+	}
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUnsafeStoreLocationRefusedUnlessAllowed(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	locks := filepath.Join(t.TempDir(), "locks")
+	mk := func(st secret.Store, allow bool) error {
+		_, err := lease.New(lease.Config[session]{
+			Store: st, Key: testKey, LockDir: locks, Codec: lease.JSONCodec[session]{},
+			SignIn:              func(context.Context) (session, error) { return session{}, nil },
+			AllowUnsafeLocation: allow,
+		})
+		return err
+	}
+	plain := secret.FileStore{Dir: filepath.Join(repo, "sessions")}
+	sealed := &secret.SealedStore{Blobs: plain, Keys: newMem(), KeyService: "mycli.example.com"}
+	for name, st := range map[string]secret.Store{"file store": plain, "sealed store": sealed} {
+		if err := mk(st, false); !errors.Is(err, store.ErrUnsafeLocation) {
+			t.Fatalf("%s in a work tree: New() = %v, want ErrUnsafeLocation", name, err)
+		}
+		if err := mk(st, true); err != nil {
+			t.Fatalf("%s with opt-out: New() = %v", name, err)
+		}
+	}
+	if err := mk(secret.FileStore{Dir: filepath.Join(t.TempDir(), "ok")}, false); err != nil {
+		t.Fatalf("safe store refused: %v", err)
+	}
 }
