@@ -63,7 +63,12 @@ expires. It is portal-agnostic and generic over your session type.
 ```mermaid
 flowchart LR
     A[Acquire] --> B{Cached session valid<br/>for the margin?}
-    B -- yes --> L[Lease]
+    B -- yes --> R{RefreshAt due?}
+    R -- no --> L[Lease]
+    R -- yes --> E{Renew succeeds?}
+    E -- yes --> S
+    E -- "no: Keep / RenewNext" --> L
+    E -- "no: Discard" --> D
     B -- no --> C{Renew set<br/>and succeeds?}
     C -- yes --> S[Save] --> L
     C -- no --> D[SignIn] --> S
@@ -123,6 +128,26 @@ Commands a CLI usually needs:
 | `auth status` | `p.Status(ctx)`: presence, source, expiry, identity, freshness; never signs in, renews or exposes the session |
 | `auth login` (force) | `p.AcquireFresh(ctx)`: ignores the cache and renewal, signs in, replaces the entry |
 | `auth logout` | `p.Forget(ctx)`: deletes the entry under the lock; idempotent. `p.ForgetWithWarnings(ctx)` also reports `ErrLockUnavailable` |
+| `auth refresh` / keep-alive | `p.Refresh(ctx)`: renews the stored session now and saves it; never signs in. `ErrNoSession` when nothing usable is stored |
+
+Some services drop a session on the server after a period of inactivity, long
+before its stated expiry, so by the time it leaves the margin renewal is too
+late. Set `RefreshAt` (it requires `Renew`) to renew such a session early while
+it is still valid, and call `Refresh` periodically as a keep-alive:
+
+```go
+cfg.RefreshAt = func(s Session) (time.Time, bool) {
+    return s.LastActivity.Add(10 * time.Minute), !s.LastActivity.IsZero()
+}
+```
+
+Once the refresh time is reached, `Acquire` tries `Renew` once under the lock.
+On success it saves and returns the renewed session. On failure it adds an
+`ErrRenewFailed` warning and returns the still-valid cached session, unless
+`Classify` says `Discard`, in which case it signs in. `Status` reports
+`RefreshDue`. `Refresh` returns an error wrapping `ErrRenewFailed` and the
+`Renew` error when renewal fails, and applies `Classify` to the stored session:
+`Keep` leaves it, `Discard` deletes it and `RenewNext` flags it.
 
 `Classify` also sees errors from `Renew`, with the cached session. `Finish` keeps
 working when the context is cancelled (Ctrl-C does not lose a `Discard`), bounded
