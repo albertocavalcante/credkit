@@ -519,7 +519,7 @@ func (p *Provider[S]) Status(ctx context.Context) Status {
 }
 
 // Forget deletes the cached session under the lock, for a logout command. It
-// is idempotent. The cleanup is not cancelled by ctx once started.
+// is idempotent. The cleanup is not canceled by ctx once started.
 func (p *Provider[S]) Forget(ctx context.Context) error {
 	cctx, cancel := p.cleanupContext(ctx)
 	defer cancel()
@@ -575,7 +575,7 @@ func (l *Lease[S]) Used() bool { return l.st.used.Load() }
 // this lease's session, so a newer session saved by another process is never
 // destroyed, and a lease whose save failed never touches the older entry.
 //
-// Storage work is not cancelled with ctx (so Ctrl-C does not lose a Discard)
+// Storage work is not canceled with ctx (so Ctrl-C does not lose a Discard)
 // but is bounded by LockWait. The returned error concerns storage (lock
 // timeout, backend failure) and is never the err passed in; after such an
 // error Finish may be called again. After success, further calls are no-ops.

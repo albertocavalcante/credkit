@@ -120,7 +120,7 @@ func (s *SealedStore) Put(ctx context.Context, key Key, value []byte) error {
 	}
 	header := []byte{sealedMagic[0], sealedMagic[1], sealedMagic[2], sealedFormat, version}
 	// The random-nonce AEAD generates a fresh nonce and prepends it.
-	envelope := aead.Seal(bytes.Clone(header), nil, value, associatedData(header, key))
+	envelope := aead.Seal(bytes.Clone(header), nil, value, associatedData(header, key)) //nolint:gosec // G407 false positive: the random-nonce AEAD ignores the nonce argument and generates its own
 	if err := s.Blobs.Put(ctx, key, envelope); err != nil {
 		return fmt.Errorf("put sealed secret: %w", err)
 	}

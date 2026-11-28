@@ -217,7 +217,7 @@ func (r *raceKeys) Get(ctx context.Context, k secret.Key) ([]byte, error) {
 }
 
 func (r *raceKeys) Create(_ context.Context, k secret.Key, _ []byte) error {
-	r.memStore.data[k] = r.planted
+	r.data[k] = r.planted
 	return secret.ErrExists
 }
 
