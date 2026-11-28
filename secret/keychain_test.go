@@ -42,6 +42,27 @@ func TestKeychainStorePutFailsWhenReadBackDiffers(t *testing.T) {
 	}
 }
 
+func TestKeychainStoreCreateIsCreateOnly(t *testing.T) {
+	cases := []struct {
+		mode    string
+		wantErr error
+	}{
+		{"create", nil},
+		{"create-exists", ErrExists},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			t.Setenv("CREDKIT_KEYCHAIN_HELPER", tc.mode)
+			t.Setenv("CREDKIT_KEYCHAIN_STATE", filepath.Join(t.TempDir(), "state"))
+			backend := KeychainStore{ExecutablePath: os.Args[0], CommandContext: keychainHelperCommand}
+			err := backend.Create(t.Context(), Key{Service: "meliboot", Account: "client-secret"}, []byte(helperSecret))
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Fatalf("Create() = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestKeychainStoreGetAndDelete(t *testing.T) {
 	backend := KeychainStore{ExecutablePath: os.Args[0], CommandContext: keychainHelperCommand}
 	t.Setenv("CREDKIT_KEYCHAIN_HELPER", "get")
@@ -148,7 +169,7 @@ func TestKeychainHelperProcess(t *testing.T) {
 		_ = os.WriteFile(os.Getenv("CREDKIT_KEYCHAIN_SPAWN_MARKER"), []byte("x"), 0o600)
 		os.Exit(0)
 	}
-	if len(args) > 0 && args[0] == "find-generic-password" && !slices.Contains(args, "-w") && mode != "put" && mode != "put-silent-failure" {
+	if len(args) > 0 && args[0] == "find-generic-password" && !slices.Contains(args, "-w") && mode != "put" && mode != "put-silent-failure" && mode != "create" && mode != "create-exists" {
 		kind := encodedKind
 		if strings.HasPrefix(mode, "get-legacy") {
 			kind = "application password"
@@ -162,7 +183,7 @@ func TestKeychainHelperProcess(t *testing.T) {
 		}
 	}
 	switch mode {
-	case "put", "put-silent-failure":
+	case "put", "put-silent-failure", "create", "create-exists":
 		// `security -i`: the only argument is -i, commands arrive on stdin.
 		if len(args) == 0 {
 			os.Exit(0) // a later call (read-back) handled below
@@ -171,8 +192,16 @@ func TestKeychainHelperProcess(t *testing.T) {
 		case "-i":
 			input, err := io.ReadAll(os.Stdin)
 			want := `add-generic-password -a "client-secret" -s "meliboot" -D ` + encodedKind + ` -U -w ` + helperEncoded + "\n"
+			if strings.HasPrefix(mode, "create") {
+				want = strings.Replace(want, " -U", "", 1) // create-only: no update flag
+			}
 			if err != nil || string(input) != want {
 				os.Exit(5)
+			}
+			if mode == "create-exists" {
+				// The item already exists with another value: the add fails, exit 0.
+				_ = os.WriteFile(os.Getenv("CREDKIT_KEYCHAIN_STATE"), []byte("x"), 0o600)
+				os.Exit(0)
 			}
 			if mode == "put-silent-failure" {
 				os.Exit(0) // exits 0 without storing, like the real tool can
@@ -185,6 +214,10 @@ func TestKeychainHelperProcess(t *testing.T) {
 				os.Exit(44)
 			}
 			if slices.Contains(args, "-w") {
+				if mode == "create-exists" {
+					_, _ = os.Stdout.WriteString("b64:" + base64.StdEncoding.EncodeToString([]byte("someone-else")) + "\n")
+					os.Exit(0)
+				}
 				_, _ = os.Stdout.WriteString(helperEncoded + "\n")
 			} else {
 				_, _ = fmt.Fprintf(os.Stdout, "    \"desc\"<blob>=\"%s\"\n", encodedKind)

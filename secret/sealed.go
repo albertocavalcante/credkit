@@ -1,6 +1,7 @@
 package secret
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -27,9 +28,6 @@ const (
 	sealedFormat     = 1
 	sealedHeaderLen  = len(sealedMagic) + 2 // magic, format, key version
 	sealedDataKeyLen = 32
-	// DefaultSealedKeyService is the key-store service used when
-	// SealedStore.KeyService is empty.
-	DefaultSealedKeyService = "credkit.sealed"
 )
 
 // SealedStore is an opt-in encryption layer over any Store. Values are sealed
@@ -40,55 +38,65 @@ const (
 // Envelope layout: "CKS" | format (1) | key version (1) | nonce (12) |
 // ciphertext+tag. The associated data covers the header and the Key's Service
 // and Account, so a blob copied to another Key, or a downgraded header, fails
-// to open. Data keys are named "key-v<N>" in Keys; Put seals with KeyVersion
-// and Get opens with the version recorded in the envelope, so rotation is
-// raising KeyVersion while old entries stay readable until DestroyKey.
+// to open. Data keys are named "key-v<N>" under KeyService in Keys; Put seals
+// with KeyVersion and Get opens with the version recorded in the envelope, so
+// rotation is raising KeyVersion while old entries stay readable until
+// DestroyKey. A binary that does not know a newer envelope format reports
+// ErrSealedCorrupt, and a caller that treats that as absent will delete it, so
+// do not run older binaries against a store a newer one has written.
 //
-// The data key is generated on first Put. Concurrent first Puts from separate
-// processes can race on key creation; serialize them (package lease does).
-// SealedStore protects data at rest only; it does not hide a value from a
-// process that can read both stores.
+// The data key is generated on first Put. When Keys implements Creator
+// (KeychainStore and FileStore do) creation is create-only, so concurrent
+// first Puts from separate processes converge on one key. Otherwise they can
+// race and the losing process's values become unreadable.
+//
+// Threat model: sealing protects data at rest against backups, file sync and
+// accidental commits. It does not hide values from malware running as the same
+// user: on macOS any process of that user can read Keychain items created
+// through /usr/bin/security, so the data key is not a barrier to local code.
 type SealedStore struct {
 	// Blobs holds sealed envelopes. Required.
 	Blobs Store
 	// Keys holds data keys. Required.
 	Keys Store
-	// KeyService is the Service under which data keys are stored in Keys.
-	// Empty selects DefaultSealedKeyService.
+	// KeyService is the Service under which this application's data keys are
+	// stored in Keys. Required, and unique per application: DestroyKey deletes
+	// by this name, so a shared name would let one tool wipe another's data.
 	KeyService string
 	// KeyVersion selects the data key used to seal new values. Zero means 1.
-	KeyVersion int
+	KeyVersion uint8
 
 	mu sync.Mutex
 }
 
-var _ Store = (*SealedStore)(nil)
+var (
+	_ Store   = (*SealedStore)(nil)
+	_ Locator = (*SealedStore)(nil)
+)
 
-func (s *SealedStore) service() string {
-	if s.KeyService == "" {
-		return DefaultSealedKeyService
+// Location returns the location of Blobs when it reports one, so a file-backed
+// sealed store can be checked for unsafe locations.
+func (s *SealedStore) Location() string {
+	if l, ok := s.Blobs.(Locator); ok {
+		return l.Location()
 	}
-	return s.KeyService
+	return ""
 }
 
-func (s *SealedStore) version() (int, error) {
-	v := s.KeyVersion
-	if v == 0 {
-		v = 1
+func (s *SealedStore) version() uint8 {
+	if s.KeyVersion == 0 {
+		return 1
 	}
-	if v < 1 || v > 255 {
-		return 0, errors.New("sealed store key version must be between 1 and 255")
-	}
-	return v, nil
+	return s.KeyVersion
 }
 
-func (s *SealedStore) keyRef(version int) Key {
-	return Key{Service: s.service(), Account: "key-v" + strconv.Itoa(version)}
+func (s *SealedStore) keyRef(version uint8) Key {
+	return Key{Service: s.KeyService, Account: "key-v" + strconv.Itoa(int(version))}
 }
 
 func (s *SealedStore) check() error {
-	if s.Blobs == nil || s.Keys == nil {
-		return errors.New("sealed store requires Blobs and Keys")
+	if s.Blobs == nil || s.Keys == nil || validateKey(Key{Service: s.KeyService, Account: "key"}) != nil {
+		return errors.New("sealed store requires Blobs, Keys and KeyService")
 	}
 	return nil
 }
@@ -101,10 +109,7 @@ func (s *SealedStore) Put(ctx context.Context, key Key, value []byte) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	version, err := s.version()
-	if err != nil {
-		return err
-	}
+	version := s.version()
 	dataKey, err := s.loadOrCreateKey(ctx, version)
 	if err != nil {
 		return err
@@ -113,15 +118,9 @@ func (s *SealedStore) Put(ctx context.Context, key Key, value []byte) error {
 	if err != nil {
 		return err
 	}
-	header := []byte{sealedMagic[0], sealedMagic[1], sealedMagic[2], sealedFormat, byte(version & 0xff)}
-	nonce := make([]byte, aead.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return fmt.Errorf("seal secret: %w", err)
-	}
-	envelope := make([]byte, 0, len(header)+len(nonce)+len(value)+aead.Overhead())
-	envelope = append(envelope, header...)
-	envelope = append(envelope, nonce...)
-	envelope = aead.Seal(envelope, nonce, value, associatedData(header, key))
+	header := []byte{sealedMagic[0], sealedMagic[1], sealedMagic[2], sealedFormat, version}
+	// The random-nonce AEAD generates a fresh nonce and prepends it.
+	envelope := aead.Seal(bytes.Clone(header), nil, value, associatedData(header, key))
 	if err := s.Blobs.Put(ctx, key, envelope); err != nil {
 		return fmt.Errorf("put sealed secret: %w", err)
 	}
@@ -146,7 +145,7 @@ func (s *SealedStore) Get(ctx context.Context, key Key) ([]byte, error) {
 		return nil, fmt.Errorf("%w: unrecognized envelope", ErrSealedCorrupt)
 	}
 	header := envelope[:sealedHeaderLen]
-	version := int(header[sealedHeaderLen-1])
+	version := header[sealedHeaderLen-1]
 	dataKey, err := s.Keys.Get(ctx, s.keyRef(version))
 	if errors.Is(err, ErrNotFound) {
 		return nil, fmt.Errorf("%w: %w", ErrSealedCorrupt, ErrSealedKeyMissing)
@@ -158,9 +157,7 @@ func (s *SealedStore) Get(ctx context.Context, key Key) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrSealedCorrupt, err)
 	}
-	rest := envelope[sealedHeaderLen:]
-	nonce, ciphertext := rest[:aead.NonceSize()], rest[aead.NonceSize():]
-	plain, err := aead.Open(nil, nonce, ciphertext, associatedData(header, key))
+	plain, err := aead.Open(nil, nil, envelope[sealedHeaderLen:], associatedData(header, key))
 	if err != nil {
 		return nil, fmt.Errorf("%w: authentication failed", ErrSealedCorrupt)
 	}
@@ -189,26 +186,23 @@ func (s *SealedStore) Purge(ctx context.Context, keys ...Key) error {
 
 // DestroyKey deletes data key version, making every value sealed with it
 // permanently unreadable (crypto-shredding). It is idempotent.
-func (s *SealedStore) DestroyKey(ctx context.Context, version int) error {
+func (s *SealedStore) DestroyKey(ctx context.Context, version uint8) error {
 	if err := s.check(); err != nil {
 		return err
 	}
-	if version < 1 || version > 255 {
-		return errors.New("sealed store key version must be between 1 and 255")
+	if version == 0 {
+		return errors.New("sealed store key version starts at 1")
 	}
 	return s.Keys.Delete(ctx, s.keyRef(version))
 }
 
-func (s *SealedStore) loadOrCreateKey(ctx context.Context, version int) ([]byte, error) {
+func (s *SealedStore) loadOrCreateKey(ctx context.Context, version uint8) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ref := s.keyRef(version)
 	dataKey, err := s.Keys.Get(ctx, ref)
 	if err == nil {
-		if len(dataKey) != sealedDataKeyLen {
-			return nil, fmt.Errorf("%w: data key has the wrong length", ErrSealedCorrupt)
-		}
-		return dataKey, nil
+		return validDataKey(dataKey)
 	}
 	if !errors.Is(err, ErrNotFound) {
 		return nil, fmt.Errorf("get sealed data key: %w", err)
@@ -217,16 +211,33 @@ func (s *SealedStore) loadOrCreateKey(ctx context.Context, version int) ([]byte,
 	if _, err = rand.Read(fresh); err != nil {
 		return nil, fmt.Errorf("generate sealed data key: %w", err)
 	}
-	if err = s.Keys.Put(ctx, ref, fresh); err != nil {
-		return nil, fmt.Errorf("put sealed data key: %w", err)
+	creator, ok := s.Keys.(Creator)
+	if !ok {
+		if err = s.Keys.Put(ctx, ref, fresh); err != nil {
+			return nil, fmt.Errorf("put sealed data key: %w", err)
+		}
+		return fresh, nil
 	}
-	// Use what the store now holds, so a lost cross-process race still seals
-	// with the surviving key.
-	stored, err := s.Keys.Get(ctx, ref)
-	if err != nil || len(stored) != sealedDataKeyLen {
-		return nil, errors.New("put sealed data key: write could not be verified")
+	err = creator.Create(ctx, ref, fresh)
+	if errors.Is(err, ErrExists) {
+		// Another process created the key first; use theirs.
+		winner, getErr := s.Keys.Get(ctx, ref)
+		if getErr != nil {
+			return nil, fmt.Errorf("get sealed data key: %w", getErr)
+		}
+		return validDataKey(winner)
 	}
-	return stored, nil
+	if err != nil {
+		return nil, fmt.Errorf("create sealed data key: %w", err)
+	}
+	return fresh, nil
+}
+
+func validDataKey(dataKey []byte) ([]byte, error) {
+	if len(dataKey) != sealedDataKeyLen {
+		return nil, fmt.Errorf("%w: data key has the wrong length", ErrSealedCorrupt)
+	}
+	return dataKey, nil
 }
 
 func newAEAD(dataKey []byte) (cipher.AEAD, error) {
@@ -237,7 +248,7 @@ func newAEAD(dataKey []byte) (cipher.AEAD, error) {
 	if err != nil {
 		return nil, fmt.Errorf("build cipher: %w", err)
 	}
-	aead, err := cipher.NewGCM(block)
+	aead, err := cipher.NewGCMWithRandomNonce(block)
 	if err != nil {
 		return nil, fmt.Errorf("build cipher: %w", err)
 	}

@@ -44,15 +44,17 @@ func (m *memStore) Delete(_ context.Context, k secret.Key) error {
 }
 
 var (
-	keyA       = secret.Key{Service: "example.com", Account: "alice"}
-	keyB       = secret.Key{Service: "example.com", Account: "bob"}
-	plaintext  = []byte("session-cookie-value")
-	dataKeyRef = secret.Key{Service: secret.DefaultSealedKeyService, Account: "key-v1"}
+	keyA         = secret.Key{Service: "example.com", Account: "alice"}
+	keyB         = secret.Key{Service: "example.com", Account: "bob"}
+	otherService = secret.Key{Service: "other.example.com", Account: "alice"}
+	plaintext    = []byte("session-cookie-value")
+	keyService   = "mycli.example.com"
+	dataKeyRef   = secret.Key{Service: keyService, Account: "key-v1"}
 )
 
 func newSealed() (*secret.SealedStore, *memStore, *memStore) {
 	blobs, keys := newMem(), newMem()
-	return &secret.SealedStore{Blobs: blobs, Keys: keys}, blobs, keys
+	return &secret.SealedStore{Blobs: blobs, Keys: keys, KeyService: keyService}, blobs, keys
 }
 
 func TestSealedStoreRoundTrip(t *testing.T) {
@@ -101,6 +103,7 @@ func TestSealedStoreFailsClosed(t *testing.T) {
 		{"truncated", func(b, _ *memStore) { b.data[keyA] = b.data[keyA][:10] }, keyA, false},
 		{"plain bytes", func(b, _ *memStore) { b.data[keyA] = []byte("not an envelope at all, plain") }, keyA, false},
 		{"copied to another Key", func(b, _ *memStore) { b.data[keyB] = b.data[keyA] }, keyB, false},
+		{"copied to another Service", func(b, _ *memStore) { b.data[otherService] = b.data[keyA] }, otherService, false},
 		{"data key missing", func(_, k *memStore) { delete(k.data, dataKeyRef) }, keyA, true},
 		{"data key replaced", func(_, k *memStore) { k.data[dataKeyRef] = bytes.Repeat([]byte{7}, 32) }, keyA, false},
 		{"data key wrong length", func(_, k *memStore) { k.data[dataKeyRef] = []byte("short") }, keyA, false},
@@ -167,19 +170,81 @@ func TestSealedStorePurgeAndValidation(t *testing.T) {
 	if err := (&secret.SealedStore{}).Put(t.Context(), keyA, plaintext); err == nil {
 		t.Fatal("Put() without stores succeeded")
 	}
-	s.KeyVersion = 300
-	if err := s.Put(t.Context(), keyA, plaintext); err == nil {
-		t.Fatal("Put() with invalid key version succeeded")
+	if err := s.DestroyKey(t.Context(), 0); err == nil {
+		t.Fatal("DestroyKey(0) succeeded")
+	}
+	if err := (&secret.SealedStore{Blobs: newMem(), Keys: newMem()}).Put(t.Context(), keyA, plaintext); err == nil {
+		t.Fatal("Put() without KeyService succeeded")
 	}
 }
 
 func TestSealedStoreOverFileStore(t *testing.T) {
 	dir := t.TempDir()
-	s := &secret.SealedStore{Blobs: secret.FileStore{Dir: dir + "/blobs"}, Keys: secret.FileStore{Dir: dir + "/keys"}}
+	s := &secret.SealedStore{Blobs: secret.FileStore{Dir: dir + "/blobs"}, Keys: secret.FileStore{Dir: dir + "/keys"}, KeyService: keyService}
 	if err := s.Put(t.Context(), keyA, plaintext); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := s.Get(t.Context(), keyA); err != nil || !bytes.Equal(got, plaintext) {
 		t.Fatalf("Get() = %q, %v", got, err)
 	}
+}
+
+func TestSealedStoreLocation(t *testing.T) {
+	dir := t.TempDir()
+	s := &secret.SealedStore{Blobs: secret.FileStore{Dir: dir}, Keys: newMem(), KeyService: keyService}
+	if got := s.Location(); got != dir {
+		t.Fatalf("Location() = %q, want %q", got, dir)
+	}
+	if got := (&secret.SealedStore{Blobs: newMem()}).Location(); got != "" {
+		t.Fatalf("Location() of non-file store = %q", got)
+	}
+}
+
+// raceKeys loses the create race: the key is absent when first read, and by
+// the time Create runs another process has planted its own.
+type raceKeys struct {
+	*memStore
+	planted []byte
+	read    bool
+}
+
+func (r *raceKeys) Get(ctx context.Context, k secret.Key) ([]byte, error) {
+	if !r.read {
+		r.read = true
+		return nil, secret.ErrNotFound
+	}
+	return r.memStore.Get(ctx, k)
+}
+
+func (r *raceKeys) Create(_ context.Context, k secret.Key, _ []byte) error {
+	r.memStore.data[k] = r.planted
+	return secret.ErrExists
+}
+
+func TestSealedStoreUsesWinnerOfKeyCreationRace(t *testing.T) {
+	keys := &raceKeys{memStore: newMem(), planted: bytes.Repeat([]byte{9}, 32)}
+	s := &secret.SealedStore{Blobs: newMem(), Keys: keys, KeyService: keyService}
+	if err := s.Put(t.Context(), keyA, plaintext); err != nil {
+		t.Fatal(err)
+	}
+	// A second store sharing only the key store, as another process would.
+	other := &secret.SealedStore{Blobs: s.Blobs, Keys: keys.memStore, KeyService: keyService}
+	if got, err := other.Get(t.Context(), keyA); err != nil || !bytes.Equal(got, plaintext) {
+		t.Fatalf("Get() with the winner's key = %q, %v", got, err)
+	}
+}
+
+func TestFileStoreCreateIsCreateOnly(t *testing.T) {
+	fs := secret.FileStore{Dir: t.TempDir()}
+	if err := fs.Create(t.Context(), keyA, []byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Create(t.Context(), keyA, []byte("second")); !errors.Is(err, secret.ErrExists) {
+		t.Fatalf("second Create() = %v, want ErrExists", err)
+	}
+	if got, _ := fs.Get(t.Context(), keyA); string(got) != "first" {
+		t.Fatalf("Create replaced the value: %q", got)
+	}
+	var _ secret.Creator = fs
+	var _ secret.Locator = fs
 }

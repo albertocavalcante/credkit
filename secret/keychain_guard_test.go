@@ -41,6 +41,9 @@ func TestKeychainStorePutRefusesOversizedCommandLine(t *testing.T) {
 			if errors.Is(err, ErrValueTooLarge) {
 				t.Fatalf("Put() refused a value at the limit: %v", err)
 			}
+			if _, statErr := os.Stat(marker); statErr != nil {
+				t.Fatalf("security was not spawned for a value at the limit: %v", statErr)
+			}
 		})
 	}
 }
