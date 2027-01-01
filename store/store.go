@@ -56,17 +56,19 @@ func XDGStateDir(appName string) (string, error) {
 }
 
 // EnsureDir creates a directory when needed and checks its security boundary.
+// path is the caller's trusted root, so it may be a symlink to a directory; the
+// directory it leads to is the one checked.
 // POSIX modes are repaired to DirPerm. Windows requires a pre-provisioned private
 // ACL and never changes it; inherited ACLs on newly created directories are checked.
 func EnsureDir(path string) error {
 	if err := os.MkdirAll(path, DirPerm); err != nil {
 		return fmt.Errorf("create directory %s: %w", path, err)
 	}
-	info, err := os.Lstat(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		return fmt.Errorf("inspect directory %s: %w", path, err)
 	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+	if !info.IsDir() {
 		return fmt.Errorf("secure directory %s: %w", path, ErrUnsafePath)
 	}
 	if err := secureDirectoryPath(path, info); err != nil {
