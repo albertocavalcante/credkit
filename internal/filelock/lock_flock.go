@@ -1,6 +1,6 @@
 //go:build darwin || linux || freebsd || netbsd || openbsd || dragonfly
 
-package lease
+package filelock
 
 import (
 	"errors"
@@ -8,7 +8,7 @@ import (
 	"syscall"
 )
 
-func tryLock(f *os.File) (bool, error) {
+func TryLock(f *os.File) (bool, error) {
 	for {
 		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		switch {
@@ -20,13 +20,13 @@ func tryLock(f *os.File) (bool, error) {
 			return false, nil
 		case errors.Is(err, syscall.ENOTSUP), errors.Is(err, syscall.EOPNOTSUPP),
 			errors.Is(err, syscall.ENOLCK), errors.Is(err, syscall.ENOSYS):
-			return false, errLockUnsupported
+			return false, ErrUnsupported
 		default:
 			return false, err
 		}
 	}
 }
 
-func unlock(f *os.File) error {
+func Unlock(f *os.File) error {
 	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 }

@@ -372,6 +372,8 @@ functions with an explicit application root to constrain descendant traversal.
 That parent, like `EnsureDir`'s argument, may be a symlink to a directory, whose
 mode writes then repair.
 Audit appends reject symlinks/nonregular files and repair overly broad file modes.
+Loggers keep an empty `<log>.lock` file beside the log, so that an entry written
+after a cut-off line starts on its own line.
 
 `token.Ledger.FindByID` now matches provider-native IDs exactly and rejects empty
 IDs. Use `FindByName` for the former display-name fallback. This prevents a

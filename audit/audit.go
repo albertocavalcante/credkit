@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/albertocavalcante/credkit/internal/filelock"
 	"github.com/albertocavalcante/credkit/store"
 )
 
@@ -46,7 +47,9 @@ func NewLogger(path string) *Logger {
 	return &Logger{path: path}
 }
 
-// Log appends an entry to the audit log. Thread-safe.
+// Log appends an entry to the audit log. Thread-safe. Loggers of the same file
+// coordinate through an advisory lock on path + ".lock". After a cut-off line
+// the entry starts on a new one.
 func (l *Logger) Log(e Entry) error {
 	if e.Timestamp.IsZero() {
 		e.Timestamp = time.Now().UTC()
@@ -69,11 +72,69 @@ func (l *Logger) Log(e Entry) error {
 	}
 	defer func() { _ = f.Close() }()
 
+	// A crash or a full disk can leave half a line, which would swallow this
+	// entry. Only under the lock can that be told from another logger's write
+	// in progress.
+	if unlock, locked := l.lock(); locked {
+		defer unlock()
+		if endsMidLine(f, l.path) {
+			data = append([]byte{'\n'}, data...)
+		}
+	}
+
 	data = append(data, '\n')
 	if _, err := f.Write(data); err != nil {
 		return fmt.Errorf("write audit entry: %w", err)
 	}
 	return nil
+}
+
+// lockWait bounds the wait for another logger, which holds the lock only for
+// one write.
+const lockWait = 2 * time.Second
+
+// lock takes the advisory lock that all loggers of this file share, on a file
+// beside it: on Windows a lock on the log itself would block Query. An entry
+// matters more than the lock, so a failure only reports false.
+func (l *Logger) lock() (unlock func(), ok bool) {
+	f, err := store.OpenLockSecure(l.path + ".lock")
+	if err != nil {
+		return nil, false
+	}
+	for deadline := time.Now().Add(lockWait); ; time.Sleep(5 * time.Millisecond) {
+		locked, err := filelock.TryLock(f)
+		if locked {
+			return func() {
+				_ = filelock.Unlock(f)
+				_ = f.Close()
+			}, true
+		}
+		if err != nil || time.Now().After(deadline) {
+			_ = f.Close()
+			return nil, false
+		}
+	}
+}
+
+// endsMidLine reports whether the log's last byte is not a newline. f is the
+// open log, which is write-only; path is read only while it names that file.
+func endsMidLine(f *os.File, path string) bool {
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return false
+	}
+	r, err := os.Open(path) //nolint:gosec // path from Logger, not user input
+	if err != nil {
+		return false
+	}
+	defer func() { _ = r.Close() }()
+	opened, err := r.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return false
+	}
+	last := []byte{0}
+	_, err = r.ReadAt(last, info.Size()-1)
+	return err == nil && last[0] != '\n'
 }
 
 // Query reads entries from the audit log, filtered by time and optionally by provider.

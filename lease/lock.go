@@ -6,20 +6,21 @@ import (
 	"fmt"
 	"os"
 	"time"
+
+	"github.com/albertocavalcante/credkit/internal/filelock"
 )
 
 // ErrLockTimeout is returned when the advisory lock was not obtained within
 // Config.LockWait.
 var ErrLockTimeout = errors.New("timed out waiting for session lock")
 
-// errLockUnsupported is returned by tryLock where advisory locking does not
-// exist or the filesystem refuses it (some network mounts). The provider then
-// runs without the lock and warns.
-var errLockUnsupported = errors.New("advisory locking unsupported")
+// errLockUnsupported marks a platform or filesystem without advisory locking.
+// The provider then runs without the lock and warns.
+var errLockUnsupported = filelock.ErrUnsupported
 
-// lockAttempt is tryLock behind a seam so tests can simulate platforms or
-// filesystems without locking.
-var lockAttempt = tryLock
+// lockAttempt is filelock.TryLock behind a seam so tests can simulate platforms
+// or filesystems without locking.
+var lockAttempt = filelock.TryLock
 
 const lockPoll = 20 * time.Millisecond
 
@@ -29,7 +30,7 @@ type fileLock struct {
 	f *os.File
 }
 
-// acquire polls tryLock until it succeeds, ctx ends or wait elapses. A negative
+// acquire polls filelock.TryLock until it succeeds, ctx ends or wait elapses. A negative
 // wait has no deadline: only ctx ends it.
 func acquire(ctx context.Context, f *os.File, wait time.Duration) (*fileLock, error) {
 	var expired <-chan time.Time
@@ -67,6 +68,6 @@ func (l *fileLock) release() {
 	if l == nil {
 		return
 	}
-	_ = unlock(l.f)
+	_ = filelock.Unlock(l.f)
 	_ = l.f.Close()
 }
