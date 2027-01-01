@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -19,7 +21,9 @@ import (
 // Marshaling a Token to JSON writes the access and refresh tokens, so that it
 // can be saved (for example through lease.JSONCodec). Marshal it only into
 // protected storage. log/slog prints a Token as redacted; a struct that holds
-// one is encoded by a JSON log handler with the secrets in it.
+// one is encoded by a JSON log handler with the secrets in it. Do not embed
+// Token in a struct: its MarshalJSON would be promoted and drop the other
+// fields.
 type Token struct {
 	AccessToken  string         `json:"-"`
 	RefreshToken string         `json:"-"`
@@ -52,9 +56,7 @@ func (Token) LogValue() slog.Value { return slog.StringValue("[REDACTED]") }
 func (t Token) MarshalJSON() ([]byte, error) {
 	out := make(map[string]any, len(t.Extra)+5)
 	maps.Copy(out, t.Extra)
-	for _, k := range standardKeys {
-		delete(out, k)
-	}
+	deleteStandard(out)
 	for k, v := range map[string]string{"access_token": t.AccessToken, paramRefreshToken: t.RefreshToken, "token_type": t.TokenType, "scope": t.Scope} {
 		if v != "" {
 			out[k] = v
@@ -72,6 +74,14 @@ func (t Token) MarshalJSON() ([]byte, error) {
 
 // standardKeys are the JSON names that fields hold, so they never stay in Extra.
 var standardKeys = []string{"access_token", paramRefreshToken, "token_type", "scope", "expires_in", savedExpiryKey}
+
+// deleteStandard drops the standard names from extra. It ignores case, as
+// encoding/json does when it fills the fields from them.
+func deleteStandard(extra map[string]any) {
+	maps.DeleteFunc(extra, func(name string, _ any) bool {
+		return slices.ContainsFunc(standardKeys, func(k string) bool { return strings.EqualFold(k, name) })
+	})
+}
 
 // tokenWire is the JSON shape per RFC 6749 §5.1. Used for both parse and
 // the public Token.Extra population. ExpiresIn is relative-seconds; we
@@ -100,9 +110,7 @@ func (t *Token) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &all); err != nil {
 		return fmt.Errorf("oauth: unmarshal token extras: %w", err)
 	}
-	for _, k := range standardKeys {
-		delete(all, k)
-	}
+	deleteStandard(all)
 	if wire.ExpiresIn > math.MaxInt64/int64(time.Second) {
 		return errors.New("oauth: expires_in exceeds supported duration")
 	}
