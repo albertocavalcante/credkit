@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -85,31 +86,45 @@ func deleteStandard(extra map[string]any) {
 
 // lifetime is expires_in in whole seconds. RFC 6749 says it is a number, but
 // some providers send a string or a decimal. A fraction is dropped, except that
-// a positive value under a second counts as one.
+// a positive value under a second counts as one. An empty string means the
+// expiry is unknown.
 type lifetime int64
 
 // maxLifetime is the longest lifetime a time.Duration holds.
 const maxLifetime = math.MaxInt64 / int64(time.Second)
 
+// UnmarshalJSON never quotes the value, which the server chose, in an error.
 func (l *lifetime) UnmarshalJSON(data []byte) error {
-	var number json.Number
-	// The decoder's errors quote the value, which the server chose, so they are
-	// not passed on.
-	if json.Unmarshal(data, &number) != nil {
-		return errors.New("expires_in is not a number")
-	}
-	if number == "" { // null
+	text := string(data)
+	if text == "null" {
 		return nil
 	}
-	// A number too large for float64 parses as an infinity, with an error.
-	seconds, err := number.Float64()
+	notANumber := errors.New("expires_in is not a number")
+	quoted := strings.HasPrefix(text, `"`)
+	if quoted {
+		if json.Unmarshal(data, &text) != nil {
+			return notANumber
+		}
+		if text = strings.TrimSpace(text); text == "" {
+			*l = 0
+			return nil
+		}
+	}
+	// ParseFloat also reads hexadecimal, "Inf" and "NaN".
+	if strings.Trim(text, "0123456789+-.eE") != "" {
+		return notANumber
+	}
+	// A number too large for float64 parses as an infinity, and one too small
+	// as zero.
+	seconds, err := strconv.ParseFloat(text, 64)
+	mantissa, _, _ := strings.Cut(strings.ToLower(text), "e")
 	switch {
+	case errors.Is(err, strconv.ErrSyntax) || !quoted && math.IsInf(seconds, -1):
+		return notANumber
 	case seconds > float64(maxLifetime):
 		return errors.New("expires_in exceeds supported duration")
-	case seconds <= 0:
+	case seconds < 0 || strings.HasPrefix(mantissa, "-") || !strings.ContainsAny(mantissa, "123456789"):
 		*l = 0
-	case err != nil:
-		return errors.New("expires_in is not a number")
 	default:
 		// Less than a second must not become "no known expiry".
 		*l = max(lifetime(seconds), 1)
