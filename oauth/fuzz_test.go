@@ -11,7 +11,7 @@ import (
 )
 
 func FuzzTokenUnmarshal(f *testing.F) {
-	for _, seed := range []string{`{}`, `null`, `{"access_token":"new"}`, `{"access_token":"new","expires_in":1,"custom":true}`, `{"expires_in":9223372036854775807}`, `{"expires_in":-1}`, `{"access_token":4}`, `{"custom":1e1000}`, `{"credkit_expires_at":"2027-01-02T03:04:05Z"}`, `{"credkit_expires_at":5}`} {
+	for _, seed := range []string{`{}`, `null`, `{"access_token":"new"}`, `{"access_token":"new","expires_in":1,"custom":true}`, `{"expires_in":9223372036854775807}`, `{"expires_in":-1}`, `{"access_token":4}`, `{"custom":1e1000}`, `{"expires_in":"3600"}`, `{"expires_in":3.6e3}`, `{"expires_in":""}`, `{"credkit_expires_at":"2027-01-02T03:04:05Z"}`, `{"credkit_expires_at":5}`} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, input string) {
@@ -32,8 +32,8 @@ func FuzzTokenUnmarshal(f *testing.F) {
 			return
 		}
 		var wire struct {
-			AccessToken string `json:"access_token"`
-			ExpiresIn   int64  `json:"expires_in"`
+			AccessToken string      `json:"access_token"`
+			ExpiresIn   json.Number `json:"expires_in"`
 
 			SavedExpiry time.Time `json:"credkit_expires_at"`
 		}
@@ -52,12 +52,16 @@ func FuzzTokenUnmarshal(f *testing.F) {
 		if got.AccessToken != wire.AccessToken {
 			t.Fatal("access token did not replace prior value")
 		}
-		if wire.ExpiresIn <= 0 {
+		var seconds float64
+		if wire.ExpiresIn != "" {
+			seconds, _ = wire.ExpiresIn.Float64()
+		}
+		if int64(seconds) <= 0 {
 			if !got.ExpiresAt.Equal(wire.SavedExpiry) {
 				t.Fatal("unknown expiry retained prior expiry")
 			}
 		} else {
-			d := time.Duration(wire.ExpiresIn) * time.Second
+			d := time.Duration(int64(seconds)) * time.Second
 			if got.ExpiresAt.Before(before.Add(d)) || got.ExpiresAt.After(after.Add(d)) {
 				t.Fatal("expiry outside decode interval")
 			}
