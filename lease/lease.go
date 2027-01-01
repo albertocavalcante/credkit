@@ -211,7 +211,9 @@ type Config[S any] struct {
 	// running after its context is canceled (so Ctrl-C still records a
 	// Discard). Zero means the smaller of LockWait and DefaultCleanupWait, so a
 	// long LockWait for interactive sign-in does not make a canceled Finish
-	// hang; a negative value is treated like zero.
+	// hang; a negative value is treated like zero. It also bounds how long the
+	// save of a renewed or signed-in session continues once its context ends;
+	// there zero means DefaultCleanupWait, whatever LockWait is.
 	CleanupWait time.Duration
 
 	// Codec encodes and decodes sessions.
@@ -776,7 +778,9 @@ func (p *Provider[S]) remove(ctx context.Context, warnings *[]error) {
 
 func (p *Provider[S]) save(ctx context.Context, payload []byte, src Source, warnings *[]error) {
 	env := envelope{Version: envelopeVersion, Source: src.String(), SavedAt: p.cfg.Clock().UTC(), Session: payload}
-	if err := p.write(ctx, env); err != nil {
+	sctx, cancel := p.saveContext(ctx)
+	defer cancel()
+	if err := p.write(sctx, env); err != nil {
 		*warnings = append(*warnings, err)
 	}
 }
@@ -807,6 +811,29 @@ func (p *Provider[S]) cleanupContext(ctx context.Context) (context.Context, cont
 		}
 	}
 	return context.WithTimeout(context.WithoutCancel(ctx), wait)
+}
+
+// saveContext carries ctx's values to the write of a new session, which must
+// outlive a cancellation: Renew has already spent the old refresh token. The
+// write is not bounded while ctx is live (a keychain may be asking the user to
+// unlock it), and has CleanupWait, or DefaultCleanupWait, once ctx ends.
+func (p *Provider[S]) saveContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	grace := p.cfg.CleanupWait
+	if grace <= 0 {
+		grace = DefaultCleanupWait
+	}
+	detached, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, func() {
+		select {
+		case <-time.After(grace):
+			cancel()
+		case <-detached.Done():
+		}
+	})
+	return detached, func() {
+		stop()
+		cancel()
+	}
 }
 
 // Status describes the cached session without any secret.
