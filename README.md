@@ -324,7 +324,7 @@ total, valid, invalid, expired, expiringSoon := report.Counts()
 ## Design Principles
 
 - **Stdlib-first**: `golang.org/x/term` supplies masked terminal input; `golang.org/x/sys/windows` supplies native ACL validation
-- **XDG-compliant**: Respects `$XDG_CONFIG_HOME`, falls back to `~/.config/<app>`
+- **XDG-compliant**: Respects an absolute `$XDG_CONFIG_HOME`, falls back to `~/.config/<app>`
 - **Secure by default**: POSIX files at 0600 and directories at 0700; Windows validates explicitly provisioned private ACLs
 - **Standalone-friendly**: Each CLI tool imports only what it needs, no orchestrator dependency
 - **Thread-safe**: Ledger transactions are serialized across instances in this process; each audit logger supports concurrent use

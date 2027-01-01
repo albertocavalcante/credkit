@@ -201,3 +201,27 @@ func TestExists(t *testing.T) {
 		t.Fatal("nonexistent should not exist")
 	}
 }
+
+// A relative value would put credentials under whatever directory the command
+// runs in. The XDG spec says to ignore it.
+func TestXDGDirsIgnoreRelativeValues(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, tc := range []struct {
+		env      string
+		dir      func(string) (string, error)
+		fallback string
+	}{
+		{"XDG_CONFIG_HOME", store.XDGConfigDir, filepath.Join(home, ".config", "myapp")},
+		{"XDG_STATE_HOME", store.XDGStateDir, filepath.Join(home, ".local", "state", "myapp")},
+	} {
+		for _, value := range []string{"rel", "./rel", "..", "."} {
+			t.Setenv(tc.env, value)
+			got, err := tc.dir("myapp")
+			if err != nil || got != tc.fallback {
+				t.Errorf("%s=%q: got %q, %v; want %q", tc.env, value, got, err, tc.fallback)
+			}
+		}
+	}
+}

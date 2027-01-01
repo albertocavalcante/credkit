@@ -65,8 +65,10 @@ func TestCreateSecureAtIsCreateOnly(t *testing.T) {
 }
 
 func TestXDGStateDir(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", "/state")
-	if got, _ := store.XDGStateDir("mycli"); got != filepath.Join("/state", "mycli") {
+	// "/state" has no drive letter, so it is not absolute on Windows.
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	if got, _ := store.XDGStateDir("mycli"); got != filepath.Join(state, "mycli") {
 		t.Fatalf("XDGStateDir() = %q", got)
 	}
 	t.Setenv("XDG_STATE_HOME", "")
