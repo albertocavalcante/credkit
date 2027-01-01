@@ -161,12 +161,18 @@ type JSONCodec[S any] struct{}
 // Encode marshals s as JSON.
 func (JSONCodec[S]) Encode(s S) ([]byte, error) { return json.Marshal(s) }
 
-// Decode unmarshals JSON into a new S.
+// Decode unmarshals JSON into a new S. An empty object is refused: it holds no
+// session, and releases that could not marshal an oauth.Token saved one.
 func (JSONCodec[S]) Decode(b []byte) (S, error) {
 	var s S
+	if string(b) == "{}" {
+		return s, errEmptySession
+	}
 	err := json.Unmarshal(b, &s)
 	return s, err
 }
+
+var errEmptySession = errors.New("empty session")
 
 // Config wires a Provider. Store, Key, LockDir, Margin, Codec and SignIn are
 // required.

@@ -11,7 +11,7 @@ import (
 )
 
 func FuzzTokenUnmarshal(f *testing.F) {
-	for _, seed := range []string{`{}`, `null`, `{"access_token":"new"}`, `{"access_token":"new","expires_in":1,"custom":true}`, `{"expires_in":9223372036854775807}`, `{"expires_in":-1}`, `{"access_token":4}`, `{"custom":1e1000}`} {
+	for _, seed := range []string{`{}`, `null`, `{"access_token":"new"}`, `{"access_token":"new","expires_in":1,"custom":true}`, `{"expires_in":9223372036854775807}`, `{"expires_in":-1}`, `{"access_token":4}`, `{"custom":1e1000}`, `{"credkit_expires_at":"2027-01-02T03:04:05Z"}`, `{"credkit_expires_at":5}`} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, input string) {
@@ -34,6 +34,8 @@ func FuzzTokenUnmarshal(f *testing.F) {
 		var wire struct {
 			AccessToken string `json:"access_token"`
 			ExpiresIn   int64  `json:"expires_in"`
+
+			SavedExpiry time.Time `json:"credkit_expires_at"`
 		}
 		if err := json.Unmarshal([]byte(input), &wire); err != nil {
 			t.Fatalf("successful token has invalid standard fields: %v", err)
@@ -51,7 +53,7 @@ func FuzzTokenUnmarshal(f *testing.F) {
 			t.Fatal("access token did not replace prior value")
 		}
 		if wire.ExpiresIn <= 0 {
-			if !got.ExpiresAt.IsZero() {
+			if !got.ExpiresAt.Equal(wire.SavedExpiry) {
 				t.Fatal("unknown expiry retained prior expiry")
 			}
 		} else {
