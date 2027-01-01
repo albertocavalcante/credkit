@@ -83,16 +83,50 @@ func deleteStandard(extra map[string]any) {
 	})
 }
 
+// lifetime is expires_in in whole seconds. RFC 6749 says it is a number, but
+// some providers send a string or a decimal. A fraction is dropped, except that
+// a positive value under a second counts as one.
+type lifetime int64
+
+// maxLifetime is the longest lifetime a time.Duration holds.
+const maxLifetime = math.MaxInt64 / int64(time.Second)
+
+func (l *lifetime) UnmarshalJSON(data []byte) error {
+	var number json.Number
+	// The decoder's errors quote the value, which the server chose, so they are
+	// not passed on.
+	if json.Unmarshal(data, &number) != nil {
+		return errors.New("expires_in is not a number")
+	}
+	if number == "" { // null
+		return nil
+	}
+	// A number too large for float64 parses as an infinity, with an error.
+	seconds, err := number.Float64()
+	switch {
+	case seconds > float64(maxLifetime):
+		return errors.New("expires_in exceeds supported duration")
+	case seconds <= 0:
+		*l = 0
+	case err != nil:
+		return errors.New("expires_in is not a number")
+	default:
+		// Less than a second must not become "no known expiry".
+		*l = max(lifetime(seconds), 1)
+	}
+	return nil
+}
+
 // tokenWire is the JSON shape per RFC 6749 §5.1. Used for both parse and
 // the public Token.Extra population. ExpiresIn is relative-seconds; we
 // convert to absolute ExpiresAt at parse time. SavedExpiry comes only from
 // MarshalJSON, and ExpiresIn wins over it.
 type tokenWire struct {
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	TokenType    string `json:"token_type"`
-	Scope        string `json:"scope"`
-	ExpiresIn    int64  `json:"expires_in"`
+	AccessToken  string   `json:"access_token"`
+	RefreshToken string   `json:"refresh_token"`
+	TokenType    string   `json:"token_type"`
+	Scope        string   `json:"scope"`
+	ExpiresIn    lifetime `json:"expires_in"`
 
 	SavedExpiry time.Time `json:"credkit_expires_at"`
 }
@@ -111,9 +145,6 @@ func (t *Token) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("oauth: unmarshal token extras: %w", err)
 	}
 	deleteStandard(all)
-	if wire.ExpiresIn > math.MaxInt64/int64(time.Second) {
-		return errors.New("oauth: expires_in exceeds supported duration")
-	}
 	parsed := Token{AccessToken: wire.AccessToken, RefreshToken: wire.RefreshToken, TokenType: wire.TokenType, Scope: wire.Scope}
 	parsed.ExpiresAt = wire.SavedExpiry
 	if wire.ExpiresIn > 0 {
