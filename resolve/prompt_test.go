@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
 	"strings"
 	"testing"
 )
@@ -122,3 +123,10 @@ func TestPromptPlainStepWith_ReadError(t *testing.T) {
 type errReader struct{}
 
 func (errReader) Read([]byte) (int, error) { return 0, errors.New("boom") }
+
+// A prompt on stdout ends up in `mycli token > file` and $(mycli token).
+func TestPromptsGoToStderr(t *testing.T) {
+	if got := defaultTerminal().writer; got != os.Stderr {
+		t.Fatalf("prompt writer is not os.Stderr: %#v", got)
+	}
+}

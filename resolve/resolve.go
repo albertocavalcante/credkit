@@ -109,11 +109,12 @@ func defaultTerminal() terminal {
 		isTerminal:   term.IsTerminal,
 		readPassword: term.ReadPassword,
 		reader:       os.Stdin,
-		writer:       os.Stdout,
+		writer:       os.Stderr,
 	}
 }
 
 // PromptStep returns a step that prompts the user for input via the terminal.
+// The prompt goes to stderr, so it stays out of redirected or captured output.
 // It is skipped when stdin is not a terminal (e.g., in CI/CD pipelines).
 // Input is masked (not echoed) for security.
 func PromptStep(prompt string) Step {
@@ -140,7 +141,8 @@ func promptStepWith(prompt string, t terminal) Step {
 }
 
 // PromptPlainStep returns a step that prompts for non-sensitive input.
-// Input is echoed to the terminal. Skipped when stdin is not a terminal.
+// Input is echoed to the terminal and the prompt goes to stderr. Skipped when
+// stdin is not a terminal.
 func PromptPlainStep(prompt string) Step {
 	return promptPlainStepWith(prompt, defaultTerminal())
 }
