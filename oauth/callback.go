@@ -131,8 +131,9 @@ func (cb *CallbackServer) Wait(ctx context.Context) (CallbackResult, error) {
 const closeGrace = 500 * time.Millisecond
 
 // Close shuts down the server. Safe to call multiple times. Connections still
-// open after a short grace period are closed: a browser may leave a spare one
-// that never sends a request, which Shutdown alone waits seconds for.
+// open after a short grace period are closed, which cuts off a slow response:
+// a browser may leave a spare one that never sends a request, which Shutdown
+// alone waits seconds for.
 func (cb *CallbackServer) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), closeGrace)
 	defer cancel()

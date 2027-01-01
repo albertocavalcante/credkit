@@ -12,7 +12,7 @@ import (
 )
 
 // Browsers open spare connections and send nothing on them. Shutdown alone
-// waits about five seconds for each.
+// waits about five seconds before it treats them as idle.
 func TestCallbackCloseWithSpareConnection(t *testing.T) {
 	cb, err := oauth.StartCallbackServer(oauth.CallbackOptions{})
 	if err != nil {
