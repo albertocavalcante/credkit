@@ -30,7 +30,7 @@ type RotateResult struct {
 	NewRevoked       bool
 	OldRevoked       bool
 	LedgerRecorded   bool
-	OldLedgerRemoved bool // False when no ledger entry had the old ID.
+	OldLedgerRemoved bool // True only when a ledger entry with the old ID was removed.
 	AuditLogged      bool
 }
 

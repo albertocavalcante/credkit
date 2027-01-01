@@ -59,6 +59,14 @@ func TestRotateReportsWhetherTheOldEntryWasRemoved(t *testing.T) {
 			if result.OldLedgerRemoved != tc.want {
 				t.Errorf("OldLedgerRemoved = %v, want %v", result.OldLedgerRemoved, tc.want)
 			}
+			// The replacement is recorded; the old entry stays only if unmatched.
+			entries, err := ledger.List("")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := map[bool]int{true: 1, false: 2}[tc.want]; len(entries) != want {
+				t.Errorf("entries = %d, want %d", len(entries), want)
+			}
 		})
 	}
 }
