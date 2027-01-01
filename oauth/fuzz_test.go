@@ -56,12 +56,12 @@ func FuzzTokenUnmarshal(f *testing.F) {
 		if wire.ExpiresIn != "" {
 			seconds, _ = wire.ExpiresIn.Float64()
 		}
-		if int64(seconds) <= 0 {
+		if seconds <= 0 {
 			if !got.ExpiresAt.Equal(wire.SavedExpiry) {
 				t.Fatal("unknown expiry retained prior expiry")
 			}
 		} else {
-			d := time.Duration(int64(seconds)) * time.Second
+			d := time.Duration(max(int64(seconds), 1)) * time.Second
 			if got.ExpiresAt.Before(before.Add(d)) || got.ExpiresAt.After(after.Add(d)) {
 				t.Fatal("expiry outside decode interval")
 			}

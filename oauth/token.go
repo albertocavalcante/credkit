@@ -84,7 +84,8 @@ func deleteStandard(extra map[string]any) {
 }
 
 // lifetime is expires_in in whole seconds. RFC 6749 says it is a number, but
-// some providers send a string or a decimal. A fraction is dropped.
+// some providers send a string or a decimal. A fraction is dropped, except that
+// a positive value under a second counts as one.
 type lifetime int64
 
 // maxLifetime is the longest lifetime a time.Duration holds.
@@ -92,8 +93,10 @@ const maxLifetime = math.MaxInt64 / int64(time.Second)
 
 func (l *lifetime) UnmarshalJSON(data []byte) error {
 	var number json.Number
-	if err := json.Unmarshal(data, &number); err != nil {
-		return fmt.Errorf("expires_in is not a number: %w", err)
+	// The decoder's errors quote the value, which the server chose, so they are
+	// not passed on.
+	if json.Unmarshal(data, &number) != nil {
+		return errors.New("expires_in is not a number")
 	}
 	if number == "" { // null
 		return nil
@@ -106,9 +109,10 @@ func (l *lifetime) UnmarshalJSON(data []byte) error {
 	case seconds <= 0:
 		*l = 0
 	case err != nil:
-		return fmt.Errorf("parse expires_in: %w", err)
+		return errors.New("expires_in is not a number")
 	default:
-		*l = lifetime(seconds)
+		// Less than a second must not become "no known expiry".
+		*l = max(lifetime(seconds), 1)
 	}
 	return nil
 }
