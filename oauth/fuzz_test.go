@@ -2,8 +2,11 @@ package oauth_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,7 +36,7 @@ func FuzzTokenUnmarshal(f *testing.F) {
 		}
 		var wire struct {
 			AccessToken string      `json:"access_token"`
-			ExpiresIn   json.Number `json:"expires_in"`
+			ExpiresIn   any `json:"expires_in"`
 
 			SavedExpiry time.Time `json:"credkit_expires_at"`
 		}
@@ -52,9 +55,15 @@ func FuzzTokenUnmarshal(f *testing.F) {
 		if got.AccessToken != wire.AccessToken {
 			t.Fatal("access token did not replace prior value")
 		}
+		// A positive value too small for float64 still counts as a lifetime.
 		var seconds float64
-		if wire.ExpiresIn != "" {
-			seconds, _ = wire.ExpiresIn.Float64()
+		text := strings.TrimSpace(fmt.Sprint(wire.ExpiresIn))
+		if wire.ExpiresIn != nil && text != "" {
+			seconds, _ = strconv.ParseFloat(text, 64)
+			mantissa, _, _ := strings.Cut(strings.ToLower(text), "e")
+			if seconds == 0 && !strings.HasPrefix(mantissa, "-") && strings.ContainsAny(mantissa, "123456789") {
+				seconds = 1
+			}
 		}
 		if seconds <= 0 {
 			if !got.ExpiresAt.Equal(wire.SavedExpiry) {
