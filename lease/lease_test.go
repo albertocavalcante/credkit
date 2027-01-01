@@ -3,6 +3,7 @@ package lease_test
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -673,6 +674,51 @@ func TestRedaction(t *testing.T) {
 	}
 	if wrapped.Reveal().Token != token {
 		t.Fatal("Reveal() lost the value")
+	}
+}
+
+// fmt cannot call Format on an unexported field and prints its raw contents, so
+// the wrappers must not keep the session where that walk can reach it.
+func TestRedactionInUnexportedFields(t *testing.T) {
+	const token = "hunter2-token"
+	want := session{User: "alice", Token: token, Expires: t0.Add(time.Hour)}
+	h := newHarness(t, newMem(), func(c *lease.Config[session]) {
+		c.SignIn = func(context.Context) (session, error) { return want, nil }
+	})
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	type client struct {
+		sess  lease.Secret[session]
+		byPtr *lease.Secret[session]
+		lease lease.Lease[session]
+	}
+	wrapped := lease.NewSecret(want)
+	c := client{sess: wrapped, byPtr: &wrapped, lease: *l}
+	// The session and its encoded form, as text, decimal bytes and hex.
+	raw := []byte(token)
+	leaks := []string{
+		token, strings.Trim(fmt.Sprintf("%d", raw), "[]"), fmt.Sprintf("%x", raw), fmt.Sprintf("%X", raw),
+		base64.StdEncoding.EncodeToString([]byte(`{"user":"alice"`))[:12],
+		strings.Trim(fmt.Sprintf("%d", []byte(`"alice"`)), "[]"),
+	}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%d", "%x", "%X", "%t", "%f", "%p"} {
+		for _, value := range []any{c, &c, []any{c}, struct{ inner client }{c}} {
+			out := fmt.Sprintf(verb, value)
+			for _, leak := range leaks {
+				if strings.Contains(out, leak) {
+					t.Errorf("%s of %T leaks %q in %q", verb, value, leak, out)
+				}
+			}
+		}
+	}
+	if got := c.sess.Reveal(); got != want {
+		t.Errorf("Reveal() = %+v", got.User)
+	}
+	var zero lease.Secret[session]
+	if got := zero.Reveal(); got != (session{}) {
+		t.Error("zero Secret must reveal the zero value")
 	}
 }
 

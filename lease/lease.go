@@ -781,7 +781,7 @@ func (p *Provider[S]) write(ctx context.Context, env envelope) error {
 }
 
 func (p *Provider[S]) lease(sess S, payload []byte, src Source, warnings []error) *Lease[S] {
-	return &Lease[S]{st: &leaseState[S]{p: p, sess: NewSecret(sess), payload: payload, src: src, warnings: warnings}}
+	return &Lease[S]{st: &leaseState[S]{p: p, sess: NewSecret(sess), payload: NewSecret(payload), src: src, warnings: warnings}}
 }
 
 // cleanupContext detaches storage cleanup from cancellation, so an interrupted
@@ -886,7 +886,7 @@ type Lease[S any] struct {
 type leaseState[S any] struct {
 	p        *Provider[S]
 	sess     Secret[S]
-	payload  []byte
+	payload  Secret[[]byte] // the encoded session
 	src      Source
 	mu       sync.Mutex // guards warnings
 	warnings []error
@@ -964,7 +964,7 @@ func (st *leaseState[S]) apply(ctx context.Context, outcome Outcome, warnings *[
 	if outcome == RenewNext {
 		mutate = func(env *envelope) { env.RenewNext = true }
 	}
-	return st.p.rewriteIfCurrent(ctx, st.payload, mutate)
+	return st.p.rewriteIfCurrent(ctx, st.payload.Reveal(), mutate)
 }
 
 // String implements fmt.Stringer without exposing the session.
