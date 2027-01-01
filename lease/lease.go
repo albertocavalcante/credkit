@@ -373,9 +373,10 @@ type entry[S any] struct {
 // Config.RefreshAt says a cached session that is still valid is due, Acquire
 // first tries to renew it and keeps the cached one if that fails (unless
 // Classify says Discard), if the lock is busy, or if the store cannot be
-// re-read. It returns an error only when no session can be obtained: SignIn
-// failed, a new session had the wrong identity, or the lock could not be
-// taken. Storage problems never fail it; they appear in Lease.Warnings.
+// re-read. It returns an error only when no session can be
+// obtained: SignIn failed, a new session had the wrong identity, the lock could
+// not be taken, or a sign-in was needed but ctx had already ended. Storage
+// problems never fail it; they appear in Lease.Warnings.
 func (p *Provider[S]) Acquire(ctx context.Context) (*Lease[S], error) {
 	return p.acquire(ctx, false)
 }
@@ -455,6 +456,11 @@ func (p *Provider[S]) acquire(ctx context.Context, force bool) (*Lease[S], error
 		}
 	}
 
+	// A canceled read looks like an unavailable store, and SignIn may open a
+	// browser before it looks at ctx.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	sess, err := p.cfg.SignIn(ctx)
 	if err != nil {
 		return nil, err
