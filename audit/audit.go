@@ -73,13 +73,13 @@ func (l *Logger) Log(e Entry) error {
 	defer func() { _ = f.Close() }()
 
 	// A crash or a full disk can leave half a line, which would swallow this
-	// entry. Only under the lock can that be told from another logger's write
-	// in progress.
+	// entry. The lock keeps another logger's write in progress from looking
+	// like one; without it the worst case is a blank line, which Query skips.
 	if unlock, locked := l.lock(); locked {
 		defer unlock()
-		if endsMidLine(f, l.path) {
-			data = append([]byte{'\n'}, data...)
-		}
+	}
+	if endsMidLine(f, l.path) {
+		data = append([]byte{'\n'}, data...)
 	}
 
 	data = append(data, '\n')
