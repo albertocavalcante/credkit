@@ -86,7 +86,10 @@ type Session struct {
     Expires time.Time `json:"expires"`
 }
 
-state, _ := store.XDGStateDir("mycli")
+state, err := store.XDGStateDir("mycli")
+if err != nil {
+    return err // without it the paths below would be relative
+}
 p, err := lease.New(lease.Config[Session]{
     Store:            secret.FileStore{Dir: filepath.Join(state, "sessions")},
     Key:              secret.Key{Service: "portal.example.com", Account: "alice"},

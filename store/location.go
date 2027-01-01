@@ -53,15 +53,12 @@ func CheckSafeLocation(dir string) error {
 }
 
 func resolvedHome() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	abs, err := filepath.Abs(home)
+	// A relative home must not end the walk at whatever directory it names.
+	home, err := absoluteHome()
 	if err != nil {
 		return ""
 	}
-	return resolveExisting(abs)
+	return resolveExisting(home)
 }
 
 // resolveExisting resolves symlinks in the deepest existing ancestor of path

@@ -27,13 +27,14 @@ var ErrUnsafePath = errors.New("unsafe sensitive-data path")
 
 // XDGConfigDir returns the XDG-compliant config directory for the given app.
 // It respects an absolute $XDG_CONFIG_HOME and falls back to
-// ~/.config/<appName>. A relative value is ignored, as the XDG spec requires.
+// ~/.config/<appName>. A relative value is ignored, as the XDG spec requires. The
+// fallback fails if the home directory is not an absolute path.
 func XDGConfigDir(appName string) (string, error) {
 	configHome := os.Getenv("XDG_CONFIG_HOME")
 	if !filepath.IsAbs(configHome) {
-		home, err := os.UserHomeDir()
+		home, err := absoluteHome()
 		if err != nil {
-			return "", fmt.Errorf("resolve home directory: %w", err)
+			return "", err
 		}
 		configHome = filepath.Join(home, ".config")
 	}
@@ -42,17 +43,31 @@ func XDGConfigDir(appName string) (string, error) {
 
 // XDGStateDir returns the XDG state directory for the given app: an absolute
 // $XDG_STATE_HOME or ~/.local/state, plus the app name. Session caches and locks are
-// regenerable state, so prefer it over the config directory.
+// regenerable state, so prefer it over the config directory. The fallback fails
+// if the home directory is not an absolute path.
 func XDGStateDir(appName string) (string, error) {
 	stateHome := os.Getenv("XDG_STATE_HOME")
 	if !filepath.IsAbs(stateHome) {
-		home, err := os.UserHomeDir()
+		home, err := absoluteHome()
 		if err != nil {
-			return "", fmt.Errorf("resolve home directory: %w", err)
+			return "", err
 		}
 		stateHome = filepath.Join(home, ".local", "state")
 	}
 	return filepath.Join(stateHome, appName), nil
+}
+
+// absoluteHome is os.UserHomeDir, refusing a relative value: it would put
+// credentials under whatever directory the command runs in.
+func absoluteHome() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	if !filepath.IsAbs(home) {
+		return "", errors.New("resolve home directory: HOME (USERPROFILE on Windows) is not an absolute path")
+	}
+	return home, nil
 }
 
 // EnsureDir creates a directory when needed and checks its security boundary.
