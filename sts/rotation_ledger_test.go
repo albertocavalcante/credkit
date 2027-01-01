@@ -36,3 +36,29 @@ func TestRotateRemovesLedgerEntryByProviderAndID(t *testing.T) {
 		t.Fatalf("rotation removed entries by name rather than provider+ID: %+v", entries)
 	}
 }
+
+// An entry recorded without an ID cannot be matched, and must not be reported
+// as removed: it stays in the ledger and keeps asking to be rotated.
+func TestRotateReportsWhetherTheOldEntryWasRemoved(t *testing.T) {
+	for name, tc := range map[string]struct {
+		old  token.Metadata
+		want bool
+	}{
+		"with ID":    {token.Metadata{Provider: "test", Name: "old", ID: "old-id"}, true},
+		"without ID": {token.Metadata{Provider: "test", Name: "old"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ledger := token.NewLedger(filepath.Join(privateTestDir(t), "ledger.json"))
+			if err := ledger.Record(&tc.old); err != nil {
+				t.Fatal(err)
+			}
+			result, err := sts.Rotate(t.Context(), newMockProvider(), "old-id", &sts.IssueRequest{Name: "replacement"}, sts.WithLedger(ledger))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.OldLedgerRemoved != tc.want {
+				t.Errorf("OldLedgerRemoved = %v, want %v", result.OldLedgerRemoved, tc.want)
+			}
+		})
+	}
+}

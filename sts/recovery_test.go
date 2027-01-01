@@ -125,7 +125,11 @@ func TestRotateRejectsInvalidReplacementWithoutRevokingOld(t *testing.T) {
 
 func TestRotateReportsCompletedProgress(t *testing.T) {
 	dir := privateTestDir(t)
-	got, err := sts.Rotate(t.Context(), newMockProvider(), "old-id", &sts.IssueRequest{Name: "new"}, sts.WithLedger(token.NewLedger(filepath.Join(dir, "ledger.json"))), sts.WithAudit(audit.NewLogger(filepath.Join(dir, "audit.log")), "test"))
+	ledger := token.NewLedger(filepath.Join(dir, "ledger.json"))
+	if err := ledger.Record(&token.Metadata{Provider: "test", ID: "old-id"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := sts.Rotate(t.Context(), newMockProvider(), "old-id", &sts.IssueRequest{Name: "new"}, sts.WithLedger(ledger), sts.WithAudit(audit.NewLogger(filepath.Join(dir, "audit.log")), "test"))
 	if err != nil {
 		t.Fatal(err)
 	}

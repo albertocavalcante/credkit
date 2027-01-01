@@ -115,26 +115,34 @@ func (l *Ledger) Expiring(within time.Duration) ([]Metadata, error) {
 
 // Remove deletes a token entry by provider and name.
 func (l *Ledger) Remove(provider, name string) error {
-	return l.remove(provider, func(e Metadata) bool { return e.Name == name })
+	_, err := l.remove(provider, func(e Metadata) bool { return e.Name == name })
+	return err
 }
 
 // RemoveByID deletes token entries matching the provider and provider-native ID.
 // It does not match names; use Remove for name-based deletion. An empty ID is
 // rejected so entries without provider-native IDs cannot be removed accidentally.
+// It succeeds when nothing matches; use DeleteByID to learn whether it did.
 func (l *Ledger) RemoveByID(provider, id string) error {
+	_, err := l.DeleteByID(provider, id)
+	return err
+}
+
+// DeleteByID is RemoveByID that also returns how many entries it removed.
+func (l *Ledger) DeleteByID(provider, id string) (int, error) {
 	if id == "" {
-		return errors.New("token ID cannot be empty")
+		return 0, errors.New("token ID cannot be empty")
 	}
 	return l.remove(provider, func(e Metadata) bool { return e.ID == id })
 }
 
-func (l *Ledger) remove(provider string, matches func(Metadata) bool) error {
+func (l *Ledger) remove(provider string, matches func(Metadata) bool) (int, error) {
 	processMu.Lock()
 	defer processMu.Unlock()
 
 	entries, err := l.loadLocked()
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	var kept []Metadata
@@ -144,7 +152,10 @@ func (l *Ledger) remove(provider string, matches func(Metadata) bool) error {
 		}
 		kept = append(kept, e)
 	}
-	return l.saveLocked(kept)
+	if err := l.saveLocked(kept); err != nil {
+		return 0, err
+	}
+	return len(entries) - len(kept), nil
 }
 
 // Cleanup removes expired tokens and tokens older than the given age from the ledger.

@@ -51,3 +51,20 @@ func TestRemoveByIDPreservesNamesAndOtherProviders(t *testing.T) {
 		t.Fatalf("name-based removal changed: %+v", entries)
 	}
 }
+
+func TestDeleteByIDReportsHowManyEntriesItRemoved(t *testing.T) {
+	ledger := newLedger(t)
+	for _, entry := range []token.Metadata{{Provider: "a", Name: "x", ID: "id"}, {Provider: "a", Name: "y", ID: "id"}, {Provider: "a", Name: "legacy"}} {
+		if err := ledger.Record(&entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, want := range []int{2, 0} {
+		if got, err := ledger.DeleteByID("a", "id"); err != nil || got != want {
+			t.Errorf("DeleteByID = %d, %v; want %d", got, err, want)
+		}
+	}
+	if _, err := ledger.DeleteByID("a", ""); err == nil {
+		t.Error("empty ID must be refused")
+	}
+}
