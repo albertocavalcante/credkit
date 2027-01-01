@@ -23,13 +23,13 @@ func TestTokenAcceptsExpiresInForms(t *testing.T) {
 			t.Errorf("%s: ExpiresAt in %v, Extra=%v", raw, time.Until(tok.ExpiresAt), tok.Extra)
 		}
 	}
-	for _, raw := range []string{`null`, `0`, `-5`, `"-5"`, `-1e300`, `""`, `"  "`, `-1e-1000`, `"0.0e5"`} {
+	for _, raw := range []string{`null`, `0`, `-5`, `"-5"`, `-1e300`, `"-1e1000"`, `""`, `"  "`, `-1e-1000`, `"0.0e5"`} {
 		var tok oauth.Token
 		if err := json.Unmarshal([]byte(`{"access_token":"invented","expires_in":`+raw+`}`), &tok); err != nil || !tok.ExpiresAt.IsZero() {
 			t.Errorf("%s: ExpiresAt=%v err=%v, want no expiry", raw, tok.ExpiresAt, err)
 		}
 	}
-	for _, raw := range []string{`9223372036854775807`, `"9223372036854775807"`, `1e30`, `1e1000`, `-1e1000`, `"-1e1000"`, `"1.2.3"`, `"1_000"`, `"soon"`, `"Inf"`, `"NaN"`, `"0x10"`, `true`, `{}`, `[1]`} {
+	for _, raw := range []string{`9223372036854775807`, `"9223372036854775807"`, `1e30`, `1e1000`, `-1e1000`, `"1.2.3"`, `"1_000"`, `"soon"`, `"Inf"`, `"NaN"`, `"0x10"`, `true`, `{}`, `[1]`} {
 		tok := oauth.Token{AccessToken: "old"}
 		if err := json.Unmarshal([]byte(`{"access_token":"invented","expires_in":`+raw+`}`), &tok); err == nil || tok.AccessToken != "old" {
 			t.Errorf("%s: err=%v, want refusal that leaves the token alone", raw, err)

@@ -2,7 +2,6 @@ package oauth_test
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/url"
 	"reflect"
 	"strconv"
@@ -13,8 +12,23 @@ import (
 	"github.com/albertocavalcante/credkit/oauth"
 )
 
+// wireLifetime keeps expires_in as written, unquoted. As in Token, null leaves
+// an earlier value alone.
+type wireLifetime string
+
+func (w *wireLifetime) UnmarshalJSON(data []byte) error {
+	switch {
+	case string(data) == "null":
+		return nil
+	case strings.HasPrefix(string(data), `"`):
+		return json.Unmarshal(data, (*string)(w))
+	}
+	*w = wireLifetime(data)
+	return nil
+}
+
 func FuzzTokenUnmarshal(f *testing.F) {
-	for _, seed := range []string{`{}`, `null`, `{"access_token":"new"}`, `{"access_token":"new","expires_in":1,"custom":true}`, `{"expires_in":9223372036854775807}`, `{"expires_in":-1}`, `{"access_token":4}`, `{"custom":1e1000}`, `{"expires_in":"3600"}`, `{"expires_in":3.6e3}`, `{"expires_in":""}`, `{"credkit_expires_at":"2027-01-02T03:04:05Z"}`, `{"credkit_expires_at":5}`} {
+	for _, seed := range []string{`{}`, `null`, `{"access_token":"new"}`, `{"access_token":"new","expires_in":1,"custom":true}`, `{"expires_in":9223372036854775807}`, `{"expires_in":-1}`, `{"access_token":4}`, `{"custom":1e1000}`, `{"expires_in":"3600"}`, `{"expires_in":3.6e3}`, `{"expires_in":""}`, `{"expires_in":1e-1000}`, `{"expires_in":3600,"expires_in":null}`, `{"credkit_expires_at":"2027-01-02T03:04:05Z"}`, `{"credkit_expires_at":5}`} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, input string) {
@@ -35,8 +49,8 @@ func FuzzTokenUnmarshal(f *testing.F) {
 			return
 		}
 		var wire struct {
-			AccessToken string `json:"access_token"`
-			ExpiresIn   any    `json:"expires_in"`
+			AccessToken string       `json:"access_token"`
+			ExpiresIn   wireLifetime `json:"expires_in"`
 
 			SavedExpiry time.Time `json:"credkit_expires_at"`
 		}
@@ -57,8 +71,8 @@ func FuzzTokenUnmarshal(f *testing.F) {
 		}
 		// A positive value too small for float64 still counts as a lifetime.
 		var seconds float64
-		text := strings.TrimSpace(fmt.Sprint(wire.ExpiresIn))
-		if wire.ExpiresIn != nil && text != "" {
+		text := strings.TrimSpace(string(wire.ExpiresIn))
+		if text != "" {
 			seconds, _ = strconv.ParseFloat(text, 64)
 			mantissa, _, _ := strings.Cut(strings.ToLower(text), "e")
 			if seconds == 0 && !strings.HasPrefix(mantissa, "-") && strings.ContainsAny(mantissa, "123456789") {

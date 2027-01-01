@@ -100,7 +100,8 @@ func (l *lifetime) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	notANumber := errors.New("expires_in is not a number")
-	if strings.HasPrefix(text, `"`) {
+	quoted := strings.HasPrefix(text, `"`)
+	if quoted {
 		if json.Unmarshal(data, &text) != nil {
 			return notANumber
 		}
@@ -118,7 +119,7 @@ func (l *lifetime) UnmarshalJSON(data []byte) error {
 	seconds, err := strconv.ParseFloat(text, 64)
 	mantissa, _, _ := strings.Cut(strings.ToLower(text), "e")
 	switch {
-	case errors.Is(err, strconv.ErrSyntax) || math.IsInf(seconds, -1):
+	case errors.Is(err, strconv.ErrSyntax) || !quoted && math.IsInf(seconds, -1):
 		return notANumber
 	case seconds > float64(maxLifetime):
 		return errors.New("expires_in exceeds supported duration")
