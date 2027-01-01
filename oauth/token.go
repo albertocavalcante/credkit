@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"math"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -13,6 +17,13 @@ import (
 // Extra preserves provider-specific fields (e.g. "id_token" for OIDC,
 // vendor-specific claims) that the standard fields do not model. Callers
 // can extract these as needed for provider adapters.
+//
+// Marshaling a Token to JSON writes the access and refresh tokens, so that it
+// can be saved (for example through lease.JSONCodec). Marshal it only into
+// protected storage. log/slog prints a Token as redacted; a struct that holds
+// one is encoded by a JSON log handler with the secrets in it. Do not embed
+// Token in a struct: its MarshalJSON would be promoted and drop the other
+// fields.
 type Token struct {
 	AccessToken  string         `json:"-"`
 	RefreshToken string         `json:"-"`
@@ -32,15 +43,58 @@ func (t *Token) Expired() bool {
 	return time.Now().After(t.ExpiresAt)
 }
 
+// savedExpiryKey holds ExpiresAt in a marshaled Token. It is not a standard
+// name: providers use "expires_at" with their own formats, which stay in Extra.
+const savedExpiryKey = "credkit_expires_at"
+
+// LogValue implements slog.LogValuer so a logged Token shows no secrets.
+func (Token) LogValue() slog.Value { return slog.StringValue("[REDACTED]") }
+
+// MarshalJSON writes the standard field names, Extra and the absolute expiry,
+// in a form UnmarshalJSON reads back. It includes the secrets. A standard name
+// in Extra is ignored in favor of the field.
+func (t Token) MarshalJSON() ([]byte, error) {
+	out := make(map[string]any, len(t.Extra)+5)
+	maps.Copy(out, t.Extra)
+	deleteStandard(out)
+	for k, v := range map[string]string{"access_token": t.AccessToken, paramRefreshToken: t.RefreshToken, "token_type": t.TokenType, "scope": t.Scope} {
+		if v != "" {
+			out[k] = v
+		}
+	}
+	if !t.ExpiresAt.IsZero() {
+		out[savedExpiryKey] = t.ExpiresAt
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		return nil, fmt.Errorf("oauth: marshal token: %w", err)
+	}
+	return data, nil
+}
+
+// standardKeys are the JSON names that fields hold, so they never stay in Extra.
+var standardKeys = []string{"access_token", paramRefreshToken, "token_type", "scope", "expires_in", savedExpiryKey}
+
+// deleteStandard drops the standard names from extra. It ignores case, as
+// encoding/json does when it fills the fields from them.
+func deleteStandard(extra map[string]any) {
+	maps.DeleteFunc(extra, func(name string, _ any) bool {
+		return slices.ContainsFunc(standardKeys, func(k string) bool { return strings.EqualFold(k, name) })
+	})
+}
+
 // tokenWire is the JSON shape per RFC 6749 §5.1. Used for both parse and
 // the public Token.Extra population. ExpiresIn is relative-seconds; we
-// convert to absolute ExpiresAt at parse time.
+// convert to absolute ExpiresAt at parse time. SavedExpiry comes only from
+// MarshalJSON, and ExpiresIn wins over it.
 type tokenWire struct {
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token"`
 	TokenType    string `json:"token_type"`
 	Scope        string `json:"scope"`
 	ExpiresIn    int64  `json:"expires_in"`
+
+	SavedExpiry time.Time `json:"credkit_expires_at"`
 }
 
 // UnmarshalJSON parses a standard OAuth 2.0 token response and preserves
@@ -56,13 +110,12 @@ func (t *Token) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &all); err != nil {
 		return fmt.Errorf("oauth: unmarshal token extras: %w", err)
 	}
-	for _, k := range []string{"access_token", paramRefreshToken, "token_type", "scope", "expires_in"} {
-		delete(all, k)
-	}
+	deleteStandard(all)
 	if wire.ExpiresIn > math.MaxInt64/int64(time.Second) {
 		return errors.New("oauth: expires_in exceeds supported duration")
 	}
 	parsed := Token{AccessToken: wire.AccessToken, RefreshToken: wire.RefreshToken, TokenType: wire.TokenType, Scope: wire.Scope}
+	parsed.ExpiresAt = wire.SavedExpiry
 	if wire.ExpiresIn > 0 {
 		parsed.ExpiresAt = time.Now().Add(time.Duration(wire.ExpiresIn) * time.Second)
 	}

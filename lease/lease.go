@@ -53,6 +53,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/albertocavalcante/credkit/oauth"
 	"github.com/albertocavalcante/credkit/secret"
 	"github.com/albertocavalcante/credkit/store"
 )
@@ -161,12 +162,23 @@ type JSONCodec[S any] struct{}
 // Encode marshals s as JSON.
 func (JSONCodec[S]) Encode(s S) ([]byte, error) { return json.Marshal(s) }
 
-// Decode unmarshals JSON into a new S.
+// Decode unmarshals JSON into a new S. When S is an oauth.Token or a pointer
+// to one, an empty object is refused: releases that could not marshal a Token
+// saved one. A session that merely contains a Token is not checked, so call
+// Forget or AcquireFresh for one saved by those releases.
 func (JSONCodec[S]) Decode(b []byte) (S, error) {
 	var s S
+	if string(b) == "{}" {
+		switch any(s).(type) {
+		case oauth.Token, *oauth.Token:
+			return s, errEmptySession
+		}
+	}
 	err := json.Unmarshal(b, &s)
 	return s, err
 }
+
+var errEmptySession = errors.New("empty session")
 
 // Config wires a Provider. Store, Key, LockDir, Margin, Codec and SignIn are
 // required.

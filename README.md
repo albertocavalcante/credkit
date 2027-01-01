@@ -336,6 +336,8 @@ MIT
 OAuth token requests refuse redirects and bound decompressed responses to 1 MiB.
 Successful responses require a nonempty access token. Public token JSON decoding
 replaces prior derived fields and rejects expiry arithmetic overflow.
+Marshaling an `oauth.Token` writes its access and refresh tokens, with the expiry
+in `credkit_expires_at`, so marshal it only into protected storage.
 
 Use `AuthCodeURLChecked` to receive invalid-configuration errors. Configure
 `CallbackOptions.ExpectedState` to reject unrelated callbacks before consuming
