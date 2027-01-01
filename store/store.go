@@ -31,9 +31,9 @@ var ErrUnsafePath = errors.New("unsafe sensitive-data path")
 func XDGConfigDir(appName string) (string, error) {
 	configHome := os.Getenv("XDG_CONFIG_HOME")
 	if !filepath.IsAbs(configHome) {
-		home, err := os.UserHomeDir()
+		home, err := absoluteHome()
 		if err != nil {
-			return "", fmt.Errorf("resolve home directory: %w", err)
+			return "", err
 		}
 		configHome = filepath.Join(home, ".config")
 	}
@@ -46,13 +46,26 @@ func XDGConfigDir(appName string) (string, error) {
 func XDGStateDir(appName string) (string, error) {
 	stateHome := os.Getenv("XDG_STATE_HOME")
 	if !filepath.IsAbs(stateHome) {
-		home, err := os.UserHomeDir()
+		home, err := absoluteHome()
 		if err != nil {
-			return "", fmt.Errorf("resolve home directory: %w", err)
+			return "", err
 		}
 		stateHome = filepath.Join(home, ".local", "state")
 	}
 	return filepath.Join(stateHome, appName), nil
+}
+
+// absoluteHome is os.UserHomeDir, refusing a relative value: it would put
+// credentials under whatever directory the command runs in.
+func absoluteHome() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("resolve home directory: %w", err)
+	}
+	if !filepath.IsAbs(home) {
+		return "", errors.New("resolve home directory: it is not an absolute path")
+	}
+	return home, nil
 }
 
 // EnsureDir creates a directory when needed and checks its security boundary.

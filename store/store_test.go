@@ -225,3 +225,16 @@ func TestXDGDirsIgnoreRelativeValues(t *testing.T) {
 		}
 	}
 }
+
+// os.UserHomeDir passes a relative HOME through.
+func TestXDGDirsRefuseARelativeHome(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("HOME", "relhome")
+	t.Setenv("USERPROFILE", "relhome")
+	for _, dir := range []func(string) (string, error){store.XDGConfigDir, store.XDGStateDir} {
+		if got, err := dir("myapp"); err == nil || got != "" {
+			t.Errorf("got %q, %v; want an error", got, err)
+		}
+	}
+}

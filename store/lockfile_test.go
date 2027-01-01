@@ -72,9 +72,10 @@ func TestXDGStateDir(t *testing.T) {
 		t.Fatalf("XDGStateDir() = %q", got)
 	}
 	t.Setenv("XDG_STATE_HOME", "")
-	t.Setenv("HOME", "/home/example")
-	t.Setenv("USERPROFILE", "/home/example")
-	if got, _ := store.XDGStateDir("mycli"); got != filepath.Join("/home/example", ".local", "state", "mycli") {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	if got, _ := store.XDGStateDir("mycli"); got != filepath.Join(home, ".local", "state", "mycli") {
 		t.Fatalf("XDGStateDir() = %q", got)
 	}
 }
