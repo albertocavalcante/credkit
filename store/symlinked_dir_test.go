@@ -42,8 +42,24 @@ func TestSymlinkedAppDirectory(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" {
 		info, err := os.Stat(target)
-		if err != nil || info.Mode().Perm() != store.DirPerm {
-			t.Errorf("target mode = %v, %v", info.Mode().Perm(), err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != store.DirPerm {
+			t.Errorf("target mode = %v", info.Mode().Perm())
+		}
+	}
+
+	// The absolute-path helpers trust the file's immediate parent, link or not.
+	elsewhere := t.TempDir()
+	nested := filepath.Join(app, "tokens")
+	symlinkOrSkip(t, elsewhere, nested)
+	if runtime.GOOS != "windows" {
+		if err := store.WriteSecure(filepath.Join(nested, "work"), []byte("invented")); err != nil {
+			t.Errorf("WriteSecure: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(elsewhere, "work")); err != nil {
+			t.Errorf("file not in the link target: %v", err)
 		}
 	}
 
