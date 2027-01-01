@@ -27,7 +27,8 @@ var ErrUnsafePath = errors.New("unsafe sensitive-data path")
 
 // XDGConfigDir returns the XDG-compliant config directory for the given app.
 // It respects an absolute $XDG_CONFIG_HOME and falls back to
-// ~/.config/<appName>. A relative value is ignored, as the XDG spec requires.
+// ~/.config/<appName>. A relative value is ignored, as the XDG spec requires. The
+// fallback fails if the home directory is not an absolute path.
 func XDGConfigDir(appName string) (string, error) {
 	configHome := os.Getenv("XDG_CONFIG_HOME")
 	if !filepath.IsAbs(configHome) {
@@ -42,7 +43,8 @@ func XDGConfigDir(appName string) (string, error) {
 
 // XDGStateDir returns the XDG state directory for the given app: an absolute
 // $XDG_STATE_HOME or ~/.local/state, plus the app name. Session caches and locks are
-// regenerable state, so prefer it over the config directory.
+// regenerable state, so prefer it over the config directory. The fallback fails
+// if the home directory is not an absolute path.
 func XDGStateDir(appName string) (string, error) {
 	stateHome := os.Getenv("XDG_STATE_HOME")
 	if !filepath.IsAbs(stateHome) {
@@ -63,7 +65,7 @@ func absoluteHome() (string, error) {
 		return "", fmt.Errorf("resolve home directory: %w", err)
 	}
 	if !filepath.IsAbs(home) {
-		return "", errors.New("resolve home directory: it is not an absolute path")
+		return "", errors.New("resolve home directory: HOME (USERPROFILE on Windows) is not an absolute path")
 	}
 	return home, nil
 }

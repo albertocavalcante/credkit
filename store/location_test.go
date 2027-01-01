@@ -54,3 +54,16 @@ func TestCheckSafeLocation(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckSafeLocationWithARelativeHome(t *testing.T) {
+	repo := t.TempDir()
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(repo)
+	t.Setenv("HOME", ".")
+	t.Setenv("USERPROFILE", ".")
+	if err := store.CheckSafeLocation(filepath.Join(repo, "creds")); !errors.Is(err, store.ErrUnsafeLocation) {
+		t.Errorf("CheckSafeLocation() = %v, want ErrUnsafeLocation", err)
+	}
+}
