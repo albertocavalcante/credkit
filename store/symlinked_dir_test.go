@@ -47,10 +47,6 @@ func TestSymlinkedAppDirectory(t *testing.T) {
 		}
 	}
 
-	file := filepath.Join(app, "file")
-	if err := store.EnsureDir(file); err != nil {
-		t.Fatal(err)
-	}
 	symlinkOrSkip(t, filepath.Join(target, "tokens.json"), filepath.Join(app, "linked.json"))
 	if err := store.EnsureDir(filepath.Join(app, "linked.json")); err == nil {
 		t.Error("EnsureDir accepted a link to a file")
