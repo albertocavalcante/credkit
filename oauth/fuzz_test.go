@@ -35,8 +35,8 @@ func FuzzTokenUnmarshal(f *testing.F) {
 			return
 		}
 		var wire struct {
-			AccessToken string      `json:"access_token"`
-			ExpiresIn   any `json:"expires_in"`
+			AccessToken string `json:"access_token"`
+			ExpiresIn   any    `json:"expires_in"`
 
 			SavedExpiry time.Time `json:"credkit_expires_at"`
 		}
