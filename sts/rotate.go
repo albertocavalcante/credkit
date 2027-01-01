@@ -114,10 +114,11 @@ func Rotate(ctx context.Context, p Provider, oldID string, req *IssueRequest, op
 	}
 	result.OldRevoked = true
 	if cfg.ledger != nil {
-		if err := cfg.ledger.RemoveByID(providerName, oldID); err != nil {
+		removed, err := cfg.ledger.DeleteByID(providerName, oldID)
+		if err != nil {
 			return finish("rotate:record", newToken.Name, fmt.Errorf("rotate: remove old ledger entry: %w", err))
 		}
-		result.OldLedgerRemoved = true
+		result.OldLedgerRemoved = removed > 0
 	}
 	return finish("rotate", newToken.Name, nil)
 }

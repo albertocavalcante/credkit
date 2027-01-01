@@ -269,6 +269,7 @@ expires := time.Now().Add(7 * 24 * time.Hour)
 ledger.Record(&token.Metadata{
     Provider:  "sonarcloud",
     Name:      "cofre-sonarcloud-myapp-20250216T153042",
+    ID:        "provider-token-id", // lets sts.Rotate remove the entry
     ExpiresAt: &expires,
     Scope:     map[string]string{"project": "myapp"},
     Source:    "cofre",
