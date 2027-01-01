@@ -142,7 +142,8 @@ const DefaultLockWait = 30 * time.Second
 
 // DefaultCleanupWait bounds the detached cleanup of Finish and Forget when
 // Config.CleanupWait is zero and LockWait is longer or unbounded. A shorter
-// LockWait bounds it instead.
+// LockWait bounds it instead. It also bounds the save of a new session once its
+// context ends, whatever LockWait is.
 const DefaultCleanupWait = 10 * time.Second
 
 // DefaultRefreshRetry is how long Acquire waits after a failed early renewal

@@ -63,3 +63,30 @@ func TestSaveAfterCancellationIsBounded(t *testing.T) {
 		t.Fatalf("err=%v", err)
 	}
 }
+
+// slowPut takes longer to write than the test's CleanupWait.
+type slowPut struct{ *memStore }
+
+func (s slowPut) Put(ctx context.Context, k secret.Key, v []byte) error {
+	select {
+	case <-time.After(100 * time.Millisecond):
+		return s.memStore.Put(ctx, k, v)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// A keychain may be waiting for the user to unlock it, so the grace period
+// starts only once the context ends.
+func TestSaveIsNotBoundedWhileTheContextIsLive(t *testing.T) {
+	h := newHarness(t, slowPut{newMem()}, func(c *lease.Config[session]) {
+		c.CleanupWait = time.Millisecond
+		c.SignIn = func(context.Context) (session, error) {
+			return session{User: "alice", Expires: t0.Add(time.Hour)}, nil
+		}
+	})
+	l, err := h.provider.Acquire(t.Context())
+	if err != nil || len(l.Warnings()) != 0 {
+		t.Fatalf("warnings=%v err=%v", l.Warnings(), err)
+	}
+}

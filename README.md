@@ -182,6 +182,8 @@ working when the context is cancelled (Ctrl-C does not lose a `Discard`), bounde
 by `CleanupWait` (default: the smaller of `LockWait` and 10 seconds, so a long
 `LockWait` for interactive sign-in does not make a cancelled `Finish` hang). A
 `Finish` that ran without the lock adds `ErrLockUnavailable` to `l.Warnings()`.
+A new session is also saved if the context ends as `Renew` or `SignIn` returns:
+the write then has `CleanupWait` (default: 10 seconds) to finish.
 
 Encryption is opt-in. Wrap any store in a `secret.SealedStore`; the 32-byte data
 key lives in a separate store, typically the macOS Keychain, so it stays well
