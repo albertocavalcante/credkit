@@ -11,16 +11,30 @@ const Redacted = "[REDACTED]"
 // Secret wraps a value that must not leak through logs, errors or fmt output.
 // String, GoString, Format, MarshalJSON, MarshalText and LogValue all print
 // Redacted; only Reveal returns the value. Callers who must hand a session
-// around inside their own structs can wrap it in Secret to keep that property.
+// around inside their own structs can wrap it in Secret to keep that property,
+// even in an unexported field. Comparing two Secrets with == compares which
+// NewSecret call made them, not the values they hold.
 type Secret[T any] struct {
-	v T
+	// fmt cannot call Format on a Secret held in an unexported field and walks
+	// its fields instead. It follows a single pointer under some verbs (%s),
+	// never a pointer to a pointer.
+	v **T
 }
 
 // NewSecret wraps v.
-func NewSecret[T any](v T) Secret[T] { return Secret[T]{v: v} }
+func NewSecret[T any](v T) Secret[T] {
+	p := &v
+	return Secret[T]{v: &p}
+}
 
-// Reveal returns the wrapped value.
-func (s Secret[T]) Reveal() T { return s.v }
+// Reveal returns the wrapped value, or the zero value for a zero Secret.
+func (s Secret[T]) Reveal() T {
+	if s.v == nil {
+		var zero T
+		return zero
+	}
+	return **s.v
+}
 
 // String implements fmt.Stringer.
 func (Secret[T]) String() string { return Redacted }
