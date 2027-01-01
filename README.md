@@ -369,6 +369,8 @@ directories retain their modes, including 0400 files and 0500 directories. Remov
 already-private parents and never adjusts modes.
 The absolute-path store helpers trust their immediate parent. Call the `*At`
 functions with an explicit application root to constrain descendant traversal.
+That parent, like `EnsureDir`'s argument, may be a symlink to a directory, whose
+mode writes then repair.
 Audit appends reject symlinks/nonregular files and repair overly broad file modes.
 
 `token.Ledger.FindByID` now matches provider-native IDs exactly and rejects empty
